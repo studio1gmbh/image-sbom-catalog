@@ -16,6 +16,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 CYCLONEDX_VERSION = "1.7"
+MAX_SCAN_JSON_BYTES = 128 * 1024 * 1024
+MAX_SBOM_BYTES = 32 * 1024 * 1024
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 REPOSITORY = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+\Z")
 NAMESPACE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*\Z")
@@ -36,6 +38,10 @@ def no_duplicate_keys(pairs):
             raise ScanError("Duplicate JSON field")
         result[key] = value
     return result
+
+
+def no_nonfinite_constants(value):
+    raise ScanError("Invalid JSON constant")
 
 
 def validate_request(registry, repository, digest, platform, allowlist):
@@ -69,7 +75,7 @@ def decode_verified(encoded, expected_digest):
         raw = base64.b64decode(encoded, validate=True)
         if "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest:
             raise ScanError("Image metadata digest mismatch")
-        result = json.loads(raw, object_pairs_hook=no_duplicate_keys)
+        result = json.loads(raw, object_pairs_hook=no_duplicate_keys, parse_constant=no_nonfinite_constants)
     except (ValueError, TypeError, RecursionError) as exc:
         raise ScanError("Invalid image metadata") from exc
     if not isinstance(result, dict):
@@ -105,7 +111,8 @@ def validate_outputs(syft, bom, registry, repository, digest, platform):
                 or component["version"] != digest or bom["bomFormat"] != "CycloneDX"):
             raise ScanError("SBOM source identity does not match request")
         manifest = decode_verified(metadata["manifest"], digest)
-        if manifest["schemaVersion"] != 2 or manifest["mediaType"] not in MANIFEST_TYPES:
+        if (manifest["schemaVersion"] != 2 or manifest["mediaType"] not in MANIFEST_TYPES
+                or manifest["mediaType"] != metadata["mediaType"]):
             raise ScanError("Digest does not identify a supported image manifest")
         config = decode_verified(metadata["config"], manifest["config"]["digest"])
         validate_platform_details(platform, config)
@@ -114,10 +121,17 @@ def validate_outputs(syft, bom, registry, repository, digest, platform):
         raise ScanError("Incomplete scanner output") from exc
 
 
-def run_scan(registry, repository, digest, platform, allowlist, output, syft="syft", cyclonedx="cyclonedx"):
+def run_scan(registry, repository, digest, platform, allowlist, output, syft="syft", cyclonedx="cyclonedx",
+             syft_output=None):
     validate_request(registry, repository, digest, platform, allowlist)
     output = Path(output)
+    if syft_output is not None:
+        syft_output = Path(syft_output)
+        if output.resolve() == syft_output.resolve():
+            raise ScanError("SBOM and Syft output paths must differ")
     output.parent.mkdir(parents=True, exist_ok=True)
+    if syft_output is not None:
+        syft_output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="image-sbom-") as directory:
         temp = Path(directory)
         syft_json, cdx_json = temp / "syft.json", temp / "bom.json"
@@ -129,10 +143,15 @@ def run_scan(registry, repository, digest, platform, allowlist, output, syft="sy
              "-o", "cyclonedx-json@" + CYCLONEDX_VERSION + "=" + str(cdx_json), "--quiet"],
             check=True, env=env, cwd=directory,
         )
-        with syft_json.open(encoding="utf-8") as file:
-            source = json.load(file)
-        with cdx_json.open(encoding="utf-8") as file:
-            bom = json.load(file)
+        def read_document(path):
+            with path.open("rb") as file:
+                raw = file.read(MAX_SCAN_JSON_BYTES + 1)
+            if len(raw) > MAX_SCAN_JSON_BYTES:
+                raise ScanError("Scanner JSON exceeds size limit")
+            return raw, json.loads(raw, object_pairs_hook=no_duplicate_keys, parse_constant=no_nonfinite_constants)
+
+        source_bytes, source = read_document(syft_json)
+        _, bom = read_document(cdx_json)
         validate_outputs(source, bom, registry, repository, digest, platform)
         component = bom["metadata"]["component"]
         properties = component.setdefault("properties", [])
@@ -147,27 +166,34 @@ def run_scan(registry, repository, digest, platform, allowlist, output, syft="sy
              "--input-version", "v" + CYCLONEDX_VERSION.replace(".", "_"), "--fail-on-errors"],
             check=True, env=env, cwd=directory,
         )
-        # Stage atomically on the output filesystem, only after all checks succeeded.
-        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as file:
-            staged = Path(file.name)
-            try:
-                file.write(cdx_json.read_bytes())
-                file.flush()
-                os.fsync(file.fileno())
-            except BaseException:
-                staged.unlink(missing_ok=True)
-                raise
+        bom_bytes = cdx_json.read_bytes()
+        if len(bom_bytes) > MAX_SBOM_BYTES:
+            raise ScanError("SBOM exceeds the 32 MiB catalog limit")
+        # Stage each output on its own filesystem only after all validation.
+        staged = []
         try:
-            os.replace(staged, output)
+            for destination, content in ((syft_output, source_bytes), (output, bom_bytes)):
+                if destination is None:
+                    continue
+                with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as file:
+                    staged.append((Path(file.name), destination))
+                    file.write(content)
+                    file.flush()
+                    os.fsync(file.fileno())
+            for path, destination in staged:
+                os.replace(path, destination)
         finally:
-            staged.unlink(missing_ok=True)
+            for path, _ in staged:
+                path.unlink(missing_ok=True)
 
 
-def run_scan_with_retries(registry, repository, digest, platform, allowlist, output):
+def run_scan_with_retries(registry, repository, digest, platform, allowlist, output, syft_output=None):
     validate_request(registry, repository, digest, platform, allowlist)
     for attempt in range(3):
         try:
-            return run_scan(registry, repository, digest, platform, allowlist, output)
+            if syft_output is None:
+                return run_scan(registry, repository, digest, platform, allowlist, output)
+            return run_scan(registry, repository, digest, platform, allowlist, output, syft_output=syft_output)
         except (OSError, ValueError, subprocess.CalledProcessError, ScanError) as exc:
             if attempt == 2:
                 raise
@@ -183,13 +209,18 @@ def main():
     parser.add_argument("--manifest-digest", required=True)
     parser.add_argument("--platform", required=True)
     parser.add_argument("--output", required=True, help="Local staging path; not a published catalog entry")
+    parser.add_argument("--syft-output", help="Optional local staging path for the identity-checked Syft source")
     parser.add_argument("--retry", action="store_true", help="Retry failed scans after 1 and 2 minutes")
     args = parser.parse_args()
     try:
         with (ROOT / "config/image-allowlist.json").open(encoding="utf-8") as file:
             allowlist = json.load(file)
         scan = run_scan_with_retries if args.retry else run_scan
-        scan(args.registry, args.repository, args.manifest_digest, args.platform, allowlist, args.output)
+        if args.syft_output is None:
+            scan(args.registry, args.repository, args.manifest_digest, args.platform, allowlist, args.output)
+        else:
+            scan(args.registry, args.repository, args.manifest_digest, args.platform, allowlist, args.output,
+                 syft_output=args.syft_output)
     except (OSError, ValueError, subprocess.CalledProcessError, ScanError) as exc:
         print("Scan failed: " + str(exc), file=sys.stderr)
         return 1

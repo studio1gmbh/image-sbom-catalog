@@ -3,13 +3,14 @@ import copy
 import hashlib
 import io
 import json
+import stat
 import subprocess
 import unittest
 from unittest import mock
 import zipfile
 
 from scanner.bundle import MAX_ARCHIVE_BYTES, validate_bundle
-from scanner.scan import ScanError
+from scanner.scan import MAX_SBOM_BYTES, MAX_SCAN_JSON_BYTES, ScanError
 
 
 ALLOWLIST = {"docker_hub_namespaces": [], "docker_hub_repositories": ["library/redis"]}
@@ -96,6 +97,7 @@ class BundleTests(unittest.TestCase):
             [("../syft.json", "{}"), ("bom.cdx.json", "{}")],
             [("syft.json", json.dumps(source)), ("bom.cdx.json", json.dumps(bom)), ("extra", "")],
             [("syft.json", '{"source":{},"source":{}}'), ("bom.cdx.json", json.dumps(bom))],
+            [("syft.json", json.dumps(dict(source, extra=float("nan")))), ("bom.cdx.json", json.dumps(bom))],
         ):
             raw = archive(entries)
             with self.subTest(entries=entries), self.assertRaises(ScanError):
@@ -109,12 +111,37 @@ class BundleTests(unittest.TestCase):
         with mock.patch("scanner.bundle.MAX_JSON_BYTES", 1), self.assertRaises(ScanError):
             validate_bundle(*args(source, bom, digest))
         self.assertGreater(MAX_ARCHIVE_BYTES, 1)
+        self.assertGreater(MAX_ARCHIVE_BYTES, MAX_SCAN_JSON_BYTES + MAX_SBOM_BYTES)
+
+    def test_sbom_member_size_is_checked_before_validation(self):
+        source, bom, digest = documents()
+        with mock.patch("scanner.bundle.MAX_SBOM_BYTES", 1), \
+                mock.patch("scanner.bundle.subprocess.run") as validator:
+            with self.assertRaises(ScanError):
+                validate_bundle(*args(source, bom, digest))
+            validator.assert_not_called()
 
     def test_schema_failure_does_not_return_bundle(self):
         source, bom, digest = documents()
         with mock.patch("scanner.bundle.subprocess.run", side_effect=subprocess.CalledProcessError(1, "validator")):
             with self.assertRaises(subprocess.CalledProcessError):
                 validate_bundle(*args(source, bom, digest))
+
+    def test_rejects_symlink_members_and_duplicate_names(self):
+        source, bom, digest = documents()
+        for symlink in (True, False):
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as file:
+                member = zipfile.ZipInfo("syft.json")
+                if symlink:
+                    member.create_system = 3
+                    member.external_attr = (stat.S_IFLNK | 0o777) << 16
+                file.writestr(member, json.dumps(source))
+                file.writestr("syft.json" if not symlink else "bom.cdx.json", json.dumps(bom))
+            raw = output.getvalue()
+            with self.subTest(symlink=symlink), self.assertRaises(ScanError):
+                validate_bundle(io.BytesIO(raw), "sha256:" + hashlib.sha256(raw).hexdigest(),
+                                "docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,356 @@
+"""Data-branch Git object storage; no credentials, transport, or publisher activation.
+
+The injected client implements the GitHub Git Database REST operations below,
+returning decoded JSON dictionaries and raising APIError for transport, HTTP,
+or GraphQL errors. It must authenticate the intended repository and bound
+response sizes/timeouts. The mutation adapter must send a single GitHub GraphQL
+createCommitOnBranch mutation with expectedHeadOid and fileChanges.additions.
+It must reject partial GraphQL responses and errors, never fall back to REST
+ref updates. A GitHub App needs repository Contents read/write permission;
+GitHub mutation, payload, rate and branch-policy limits can reject writes.
+Actual authorization, service limits and deployment integration remain the
+caller's responsibility.
+The caller authorizes plans and transitions; write() is a low-level trusted
+primitive, not a transition validator. commit_scan_unchecked() fences completion
+against recovery using an exact-head CAS over state and SBOM together. Lease
+expiry only makes recovery eligible: whichever CAS wins decides the outcome.
+The caller still needs a reliable scheduling clock for eventual recovery.
+
+expectedHeadOid compares the current head even if it is rewound. Like any
+value-based CAS it cannot detect an ABA sequence returning to the same SHA.
+External writers must not rewind the branch; this backend cannot enforce that
+policy or substitute for authorization.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+from typing import Protocol
+
+from scanner import catalog, state
+from scanner.scan import MAX_SBOM_BYTES, ScanError, no_duplicate_keys
+
+REF = "refs/heads/catalog-data"
+STATE_PATH = "state/state.json"
+MAX_STATE = 4 * 1024 * 1024
+MAX_SBOM = MAX_SBOM_BYTES
+MAX_TREE_ENTRIES = 100000
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+class StoreError(Exception):
+    """Invalid data, API response, or unavailable data branch."""
+
+
+class Conflict(StoreError):
+    """The observed branch head changed; reread and replan."""
+
+
+class APIError(Exception):
+    """Client transport error with HTTP status, or None for unknown outcome."""
+
+    def __init__(self, status, message="GitHub API error", *, rejected=False):
+        super().__init__(message)
+        self.status = status
+        # True only for a complete GraphQL error response proving no commit.
+        self.rejected = rejected
+
+
+class Client(Protocol):
+    # Reads mirror REST Git endpoints. get_tree is non-recursive.
+    def get_ref(self, ref: str) -> dict: ...
+    def get_commit(self, sha: str) -> dict: ...
+    def get_tree(self, sha: str) -> dict: ...
+    def get_blob(self, sha: str) -> dict: ...
+    # Returns the GraphQL mutation's data.createCommitOnBranch object. The
+    # adapter supplies repositoryNameWithOwner and translates the full ref to
+    # branchName; additions are {path, contents} with base64-encoded contents.
+    def create_commit_on_branch(self, ref: str, expected_head_oid: str,
+                                additions: list, message: str) -> dict: ...
+
+
+def _sha(value):
+    if type(value) is not str or not _SHA.fullmatch(value):
+        raise StoreError("Invalid Git SHA")
+    return value
+
+
+def _field(obj, *keys):
+    try:
+        for key in keys:
+            if type(obj) is not dict:
+                raise KeyError(key)
+            obj = obj[key]
+        return obj
+    except KeyError as exc:
+        raise StoreError("Malformed GitHub response") from exc
+
+
+def _blob_sha(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
+
+
+def _encode_state(value):
+    try:
+        state.validate_state(value)
+        raw = (json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+                          allow_nan=False) + "\n").encode("ascii")
+    except (ValueError, TypeError, RecursionError, ScanError) as exc:
+        raise StoreError("Invalid state") from exc
+    if len(raw) > MAX_STATE:
+        raise StoreError("State too large")
+    return raw
+
+
+def _decode_state(raw):
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys,
+                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Invalid constant")))
+        state.validate_state(value)
+        return value
+    except (ValueError, TypeError, RecursionError, UnicodeError, ScanError) as exc:
+        raise StoreError("Invalid stored state") from exc
+
+
+def _sbom_path(identity, allowlist):
+    if type(identity) is not dict or set(identity) != {"registry", "repository", "manifest-digest", "platform"}:
+        raise StoreError("Invalid scan identity")
+    if any(type(value) is not str for value in identity.values()):
+        raise StoreError("Invalid scan identity")
+    try:
+        return catalog.sbom_path(identity["registry"], identity["repository"],
+                                 identity["manifest-digest"], identity["platform"], allowlist)
+    except (ScanError, TypeError, ValueError, KeyError) as exc:
+        raise StoreError("Invalid catalog identity") from exc
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    commit: str
+    state: dict | None
+    sbom: bytes | None = None
+
+
+class GitStore:
+    def __init__(self, client: Client):
+        self.client = client
+
+    def _head(self):
+        obj = self.client.get_ref(REF)
+        if _field(obj, "ref") != REF:
+            raise StoreError("Unexpected ref")
+        return _sha(_field(obj, "object", "sha"))
+
+    def _root(self, commit):
+        commit = _sha(commit)
+        obj = self.client.get_commit(commit)
+        if _sha(_field(obj, "sha")) != commit:
+            raise StoreError("Unexpected commit")
+        return _sha(_field(obj, "tree", "sha"))
+
+    def _entry(self, root, path):
+        parts = path.split("/")
+        current = root
+        for index, part in enumerate(parts):
+            obj = self.client.get_tree(current)
+            if _sha(_field(obj, "sha")) != current or _field(obj, "truncated") is not False:
+                raise StoreError("Invalid or truncated tree")
+            entries = _field(obj, "tree")
+            if type(entries) is not list or len(entries) > MAX_TREE_ENTRIES:
+                raise StoreError("Invalid tree entries")
+            matches = []
+            names = set()
+            for entry in entries:
+                name = _field(entry, "path")
+                if (type(name) is not str or not name or "/" in name or name in (".", "..")
+                        or "\0" in name or name in names):
+                    raise StoreError("Invalid tree entry name")
+                names.add(name)
+                if name == part:
+                    matches.append(entry)
+            if not matches:
+                return None
+            entry = matches[0]
+            current = _sha(_field(entry, "sha"))
+            if index < len(parts) - 1:
+                if (_field(entry, "mode"), _field(entry, "type")) != ("040000", "tree"):
+                    raise StoreError("Non-directory in target path")
+            elif (_field(entry, "mode"), _field(entry, "type")) != ("100644", "blob"):
+                raise StoreError("Target is not a regular non-executable file")
+        return current
+
+    def _read_blob(self, sha, limit):
+        obj = self.client.get_blob(sha)
+        if _sha(_field(obj, "sha")) != sha or _field(obj, "encoding") != "base64":
+            raise StoreError("Invalid blob response")
+        encoded = _field(obj, "content")
+        size = _field(obj, "size")
+        if (type(size) is not int or size < 0 or size > limit or type(encoded) is not str
+                or len(encoded) > ((limit + 2) // 3) * 4 + 2 * ((limit + 2) // 3)):
+            raise StoreError("Invalid blob size")
+        try:
+            raw = base64.b64decode(encoded.replace("\n", ""), validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise StoreError("Invalid blob encoding") from exc
+        if len(raw) != size or _blob_sha(raw) != sha:
+            raise StoreError("Blob content mismatch")
+        return raw
+
+    def _read_at(self, commit, *, allow_missing=False, identity=None, allowlist=None):
+        root = self._root(commit)
+        state_sha = self._entry(root, STATE_PATH)
+        if state_sha is None and not allow_missing:
+            raise StoreError("State missing; explicit initialization required")
+        current = None if state_sha is None else _decode_state(self._read_blob(state_sha, MAX_STATE))
+        sbom = None
+        if identity is not None:
+            path = _sbom_path(identity, allowlist)
+            sha = self._entry(root, path)
+            if sha is not None:
+                sbom = self._read_blob(sha, MAX_SBOM)
+        return Snapshot(commit, current, sbom)
+
+    def read(self, *, allow_missing=False, identity=None, allowlist=None):
+        """Read one immutable commit. Missing state is accepted only explicitly."""
+        if type(allow_missing) is not bool:
+            raise StoreError("Invalid initialization option")
+        try:
+            return self._read_at(self._head(), allow_missing=allow_missing,
+                                 identity=identity, allowlist=allowlist)
+        except APIError as exc:
+            raise StoreError("Unable to read data branch") from exc
+
+    def write(self, expected_commit, new_state, *, sbom_identity=None, sbom=None,
+              allowlist=None, initialize=False):
+        """Commit trusted state and optional opaque SBOM together, or raise Conflict.
+
+        On uncertain transport failure reread the branch to determine the outcome;
+        do not blindly retry. No state transition or SBOM provenance is inferred.
+        """
+        expected_commit = _sha(expected_commit)
+        if type(initialize) is not bool:
+            raise StoreError("Invalid initialization option")
+        raw_state = _encode_state(new_state)
+        if (sbom_identity is None) != (sbom is None):
+            raise StoreError("SBOM and identity must be supplied together")
+        path = None
+        if sbom is not None:
+            if type(sbom) is not bytes or not 0 < len(sbom) <= MAX_SBOM:
+                raise StoreError("SBOM must be nonempty bytes and not exceed 32 MiB")
+            path = _sbom_path(sbom_identity, allowlist)
+        try:
+            base = self._read_at(expected_commit, allow_missing=initialize)
+            if initialize and base.state is not None:
+                raise StoreError("State already initialized")
+            root = self._root(expected_commit)
+            if path is not None:
+                self._entry(root, path)
+            additions = [{"path": STATE_PATH,
+                          "contents": base64.b64encode(raw_state).decode("ascii")}]
+            if path is not None:
+                additions.append({"path": path,
+                                  "contents": base64.b64encode(sbom).decode("ascii")})
+            try:
+                result = self.client.create_commit_on_branch(
+                    REF, expected_commit, additions, "Update catalog data")
+            except APIError as exc:
+                if exc.rejected is True:
+                    try:
+                        if self._head() != expected_commit:
+                            raise Conflict("Data branch changed; reread and replan") from exc
+                    except APIError:
+                        pass
+                raise StoreError("Mutation failed or outcome unknown; reread branch") from exc
+            commit = _sha(_field(result, "commit", "oid"))
+            # A malformed success response is an unknown outcome, not a retry.
+            created = self.client.get_commit(commit)
+            parents = _field(created, "parents")
+            if (type(parents) is not list or len(parents) != 1
+                    or _sha(_field(parents[0], "sha")) != expected_commit):
+                raise StoreError("Unexpected commit parent; reread branch")
+            new_root = self._root(commit)
+            if self._entry(new_root, STATE_PATH) != _blob_sha(raw_state):
+                raise StoreError("Unexpected committed state; reread branch")
+            if path is not None and self._entry(new_root, path) != _blob_sha(sbom):
+                raise StoreError("Unexpected committed SBOM; reread branch")
+            return Snapshot(commit, json.loads(raw_state), sbom)
+        except APIError as exc:
+            raise StoreError("GitHub data operation failed") from exc
+
+    def commit_scan_unchecked(self, expected_commit, token, now, sbom, allowlist, *, publication=None):
+        """Commit a fenced scan and state atomically; does not validate provenance or SBOM.
+
+        This is not a safe publisher on its own. Lease expiry permits a
+        recovery to race; it does not revoke a claim until recovery commits.
+        """
+        try:
+            base = self._read_at(_sha(expected_commit))
+            completed = state.succeed_with_cas_fence(base.state, token, now, publication=publication)
+            identity = base.state["scans"][token[1]]["identity"]
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except (state.StateError, KeyError, TypeError, IndexError) as exc:
+            raise StoreError("Invalid or stale scan fence") from exc
+        return self.write(expected_commit, completed, sbom_identity=identity, sbom=sbom,
+                          allowlist=allowlist)
+
+    def claim(self, expected_commit, kind, key, now, lease_seconds, claim_id, *, github_run_id=None):
+        """Return a usable claim only after the claim's CAS commit succeeds."""
+        try:
+            base = self._read_at(_sha(expected_commit))
+            updated, token = state.claim(base.state, kind, key, now, lease_seconds, claim_id,
+                                         github_run_id=github_run_id)
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except state.StateError as exc:
+            raise StoreError("Unable to claim task") from exc
+        return self.write(expected_commit, updated), token
+
+    def commit_index_unchecked(self, expected_commit, token, now, arm_digest):
+        """Commit a fenced index result; does not verify its provenance or membership."""
+        try:
+            base = self._read_at(_sha(expected_commit))
+            updated = state.resolve_index_with_cas_fence(base.state, token, now, arm_digest)
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except state.StateError as exc:
+            raise StoreError("Invalid or stale index fence") from exc
+        return self.write(expected_commit, updated)
+
+    def recover(self, expected_commit, kind, key, now):
+        """Persist the revocation of an expired claim before retrying it."""
+        try:
+            base = self._read_at(_sha(expected_commit))
+            updated = state.recover(base.state, kind, key, now)
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except state.StateError as exc:
+            raise StoreError("Unable to recover task") from exc
+        return self.write(expected_commit, updated)
+
+    def fail(self, expected_commit, token, now):
+        """Persist a current claim's failure and retry schedule."""
+        try:
+            base = self._read_at(_sha(expected_commit))
+            updated = state.fail(base.state, token, now)
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except state.StateError as exc:
+            raise StoreError("Unable to fail task") from exc
+        return self.write(expected_commit, updated)
+
+    def restart(self, expected_commit, kind, key, now):
+        """Persist an explicit restart of a terminally failed task."""
+        try:
+            base = self._read_at(_sha(expected_commit))
+            updated = state.restart(base.state, kind, key, now)
+        except APIError as exc:
+            raise StoreError("Unable to read observed commit") from exc
+        except state.StateError as exc:
+            raise StoreError("Unable to restart task") from exc
+        return self.write(expected_commit, updated)

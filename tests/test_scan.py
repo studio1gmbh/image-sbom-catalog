@@ -1,13 +1,16 @@
 import base64
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
+from scanner.bundle import validate_bundle
 from scanner.scan import ScanError, decode_verified, run_scan, run_scan_with_retries, validate_outputs, validate_request
 
 
@@ -161,6 +164,26 @@ class ScanTests(unittest.TestCase):
                     self.assertEqual(run.call_count, 1)
                     self.assertEqual(output.read_text(), "unchanged")
 
+    def test_sbom_above_catalog_limit_is_not_staged(self):
+        syft, bom, digest = outputs()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "bom.json"
+            output.write_text("unchanged")
+
+            def invoke(command, **kwargs):
+                if command[0] == "syft":
+                    for arg in command:
+                        if arg.startswith("syft-json="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(syft))
+                        if arg.startswith("cyclonedx-json@1.7="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(bom))
+
+            with mock.patch("scanner.scan.MAX_SBOM_BYTES", 1), \
+                    mock.patch("scanner.scan.subprocess.run", side_effect=invoke):
+                with self.assertRaisesRegex(ScanError, "32 MiB"):
+                    run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST, output)
+            self.assertEqual(output.read_text(), "unchanged")
+
     def test_retry_backoff_and_terminal_failure(self):
         digest = "sha256:" + "a" * 64
         error = ScanError("transient failure")
@@ -177,6 +200,86 @@ class ScanTests(unittest.TestCase):
         with mock.patch("scanner.scan.run_scan") as scan, self.assertRaises(ScanError):
             run_scan_with_retries("docker.io", "unapproved/image", digest, "linux/amd64", ALLOWLIST, "out")
         scan.assert_not_called()
+
+    def test_optional_syft_output_forms_a_valid_same_scan_bundle(self):
+        syft, bom, digest = outputs()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "bom.cdx.json"
+            source = Path(directory) / "syft.json"
+
+            def invoke(command, **kwargs):
+                if command[0] == "syft":
+                    for arg in command:
+                        if arg.startswith("syft-json="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(syft))
+                        if arg.startswith("cyclonedx-json@1.7="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(bom))
+
+            with mock.patch("scanner.scan.subprocess.run", side_effect=invoke):
+                run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST,
+                         output, syft_output=source)
+            self.assertEqual(json.loads(source.read_text()), syft)
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as file:
+                file.writestr(source.name, source.read_bytes())
+                file.writestr(output.name, output.read_bytes())
+            raw = archive.getvalue()
+            with mock.patch("scanner.bundle.subprocess.run") as validator:
+                actual = validate_bundle(io.BytesIO(raw), "sha256:" + hashlib.sha256(raw).hexdigest(),
+                                         "docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST)
+            self.assertEqual(actual, output.read_bytes())
+            validator.assert_called_once()
+
+    def test_syft_output_rejects_duplicate_fields_and_failed_schema(self):
+        syft, bom, digest = outputs()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "bom.json"
+            source = Path(directory) / "syft.json"
+            output.write_text("unchanged")
+            source.write_text("unchanged")
+            for failure in ("duplicates", "schema"):
+                def invoke(command, **kwargs):
+                    if command[0] != "syft":
+                        raise subprocess.CalledProcessError(1, command)
+                    for arg in command:
+                        if arg.startswith("syft-json="):
+                            raw = '{"source":{},"source":{}}' if failure == "duplicates" else json.dumps(syft)
+                            Path(arg.split("=", 1)[1]).write_text(raw)
+                        if arg.startswith("cyclonedx-json@1.7="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(bom))
+                with self.subTest(failure=failure), mock.patch("scanner.scan.subprocess.run", side_effect=invoke):
+                    with self.assertRaises((ScanError, subprocess.CalledProcessError)):
+                        run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST,
+                                 output, syft_output=source)
+                    self.assertEqual((output.read_text(), source.read_text()), ("unchanged", "unchanged"))
+            with self.assertRaises(ScanError):
+                run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST,
+                         output, syft_output=output)
+
+    def test_failed_syft_output_replace_does_not_replace_sbom(self):
+        syft, bom, digest = outputs()
+        with tempfile.TemporaryDirectory() as directory:
+            output, source = Path(directory) / "bom.json", Path(directory) / "syft.json"
+            output.write_text("unchanged")
+            def invoke(command, **kwargs):
+                if command[0] == "syft":
+                    for arg in command:
+                        if arg.startswith("syft-json="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(syft))
+                        if arg.startswith("cyclonedx-json@1.7="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(bom))
+            with mock.patch("scanner.scan.subprocess.run", side_effect=invoke), \
+                    mock.patch("scanner.scan.os.replace", side_effect=OSError("cannot write source")):
+                with self.assertRaises(OSError):
+                    run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST,
+                             output, syft_output=source)
+            self.assertEqual(output.read_text(), "unchanged")
+
+    def test_rejects_manifest_media_type_disagreement(self):
+        syft, bom, digest = outputs()
+        syft["source"]["metadata"]["mediaType"] = "application/vnd.docker.distribution.manifest.v2+json"
+        with self.assertRaises(ScanError):
+            validate_outputs(syft, bom, "docker.io", "library/redis", digest, "linux/amd64")
 
 
 if __name__ == "__main__":

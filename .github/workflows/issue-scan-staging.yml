@@ -20,6 +20,7 @@ jobs:
       - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - id: request
         env:
@@ -29,18 +30,127 @@ jobs:
   primary:
     needs: request
     runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: ./.github/actions/install-scanner
-      - uses: ./
+      - id: scan
+        uses: ./
         with:
           registry: ${{ needs.request.outputs.registry }}
           repository: ${{ needs.request.outputs.repository }}
           manifest-digest: ${{ needs.request.outputs.manifest_digest }}
           platform: ${{ needs.request.outputs.platform }}
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: primary-sbom-${{ github.run_id }}
+          path: |
+            ${{ steps.scan.outputs.sbom-path }}
+            ${{ steps.scan.outputs.syft-path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  verify-primary:
+    needs: [request, primary]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - name: Check same-run artifact binding (not publication)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          PRODUCER_RESULT: ${{ needs.primary.result }}
+          PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}
+          IMAGE_REGISTRY: ${{ needs.request.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.request.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.request.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.request.outputs.platform }}
+        run: python3 -m scanner.staging_verify
+
+  handoff-validate:
+    needs: [request, primary]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      upload_sha256: ${{ steps.upload.outputs.artifact-digest }}
+      sbom_size: ${{ steps.handoff.outputs.sbom_size }}
+      sbom_sha256: ${{ steps.handoff.outputs.sbom_sha256 }}
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - id: handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          PRODUCER_RESULT: ${{ needs.primary.result }}
+          PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}
+          IMAGE_REGISTRY: ${{ needs.request.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.request.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.request.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.request.outputs.platform }}
+        run: python3 -m scanner.staging_handoff validate
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/validated-sbom/sbom.cdx.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  handoff-receive:
+    if: ${{ always() }}
+    needs: [handoff-validate]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VALIDATOR_RESULT: ${{ needs.handoff-validate.result }}
+      VALIDATED_ARTIFACT_ID: ${{ needs.handoff-validate.outputs.artifact_id }}
+      UPLOAD_SHA256: ${{ needs.handoff-validate.outputs.upload_sha256 }}
+      SBOM_SIZE: ${{ needs.handoff-validate.outputs.sbom_size }}
+      SBOM_SHA256: ${{ needs.handoff-validate.outputs.sbom_sha256 }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: python3 -m scanner.staging_handoff preflight
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.handoff-validate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/received-sbom
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check staging-only transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.staging_handoff receive
 
   index:
     needs: request
@@ -52,6 +162,7 @@ jobs:
       - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - id: index
         env:
@@ -70,6 +181,7 @@ jobs:
       - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: ./.github/actions/install-scanner
       - uses: ./
@@ -81,7 +193,7 @@ jobs:
 
   not-published:
     if: ${{ always() }}
-    needs: [request, primary, index, supplemental-arm64]
+    needs: [request, primary, verify-primary, handoff-validate, handoff-receive, index, supplemental-arm64]
     runs-on: ubuntu-24.04
     steps:
       - run: |

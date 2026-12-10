@@ -17,6 +17,9 @@ outputs:
   sbom-path:
     description: Local staged CycloneDX 1.7 JSON path, not a published catalog entry
     value: ${{ steps.scan.outputs.sbom-path }}
+  syft-path:
+    description: Local identity-checked Syft JSON source, including OCI manifest and config
+    value: ${{ steps.scan.outputs.syft-path }}
 runs:
   using: composite
   steps:
@@ -36,5 +39,7 @@ runs:
           --manifest-digest "$IMAGE_MANIFEST_DIGEST" \
           --platform "$IMAGE_PLATFORM" \
           --retry \
-          --output "$directory/bom.cdx.json"
+          --output "$directory/bom.cdx.json" \
+          --syft-output "$directory/syft.json"
         printf 'sbom-path=%s\n' "$directory/bom.cdx.json" >> "$GITHUB_OUTPUT"
+        printf 'syft-path=%s\n' "$directory/syft.json" >> "$GITHUB_OUTPUT"

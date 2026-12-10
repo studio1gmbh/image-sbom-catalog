@@ -68,8 +68,11 @@ Tests: `python3 -m unittest discover -s tests -v`.
 
 Die Composite Action in `action.yml` führt diesen Einzel-Scan ebenfalls aus.
 Syft und die CycloneDX CLI müssen vorher vertrauenswürdig installiert werden.
-Ihr Output `sbom-path` zeigt ausschließlich auf eine temporäre lokale Datei;
-die Action veröffentlicht keinen Katalogeintrag. Fehlgeschlagene Scans werden
+Ihre Outputs `sbom-path` und `syft-path` zeigen ausschließlich auf temporäre
+lokale Dateien desselben Scans; `syft-path` enthält auch das für die
+Digestprüfung verwendete Manifest und die Config. Die Dateien werden einzeln
+ersetzt und dürfen nur nach erfolgreichem Action-Abschluss verwendet werden.
+Die Action veröffentlicht keinen Katalogeintrag. Fehlgeschlagene Scans werden
 nach einer und zwei Minuten erneut versucht; nach drei Fehlschlägen schlägt die
 Action sichtbar fehl. Eine abgebrochene Action setzt diese Versuche nicht fort.
 
@@ -101,12 +104,27 @@ Der Kern startet derzeit selbst keinen Scan und verwaltet keinen Status.
 Identische Image-/Manifest-/Plattform-Scans teilen sich einen Schlüssel,
 unterschiedliche Index-Digests bleiben eigenständige Zusatzaufgaben. Dieser
 Plan allein speichert keinen Zustand und dedupliziert keine laufenden Jobs.
-`scanner.state` enthält einen unabhängigen, nicht integrierten Prototyp für
-Zustandsübergänge: Issue-Nummern, gemeinsame Scanidentitäten, getrennte
-Indexauflösung und ARM-Scans, Wiederholungsfristen und Claim-Tokens. Er ist
-kein abgestimmtes öffentliches Statusschema und speichert oder synchronisiert
-nichts. Insbesondere erzwingen die Funktionen allein weder atomare
-Compare-and-Swap-Updates noch Publisher-Fencing oder eine Veröffentlichung.
+`scanner.state` enthält Zustandsübergänge für Issue-Nummern, gemeinsame
+Scanidentitäten, getrennte Indexauflösung und ARM-Scans, Wiederholungsfristen
+und Claim-Tokens. Das Modell ist noch kein abgestimmtes öffentliches
+Statusschema. `scanner.intake` verbindet die Validierung eines
+authentifizierten Eröffnungsereignisses mit diesen Übergängen; die Authentizität
+des Ereignisses muss der Aufrufer sicherstellen. Das interne Format ist
+Version 3; ältere Versuchsdaten werden nicht automatisch migriert und
+fail-closed abgewiesen.
+
+`scanner.git_store` enthält einen vorbereitenden Daten-Branch-Speicher mit
+GitHub.com-API-Adapter. Er kann Issue-Status per erwarteter Commit-ID
+konflikterkennend schreiben und Scan-Status und SBOM in einem Commit ablegen.
+`scanner.intake.persist_opening` verwendet diesen Speicher für idempotente
+Eröffnungsereignisse und gemeinsame Scanidentitäten. Claims, Wiederholungen,
+Recovery, manueller Neustart und getrennte Index-/ARM-Status können ebenfalls
+gegen den erwarteten Head gespeichert werden. Die Index-Mutation prüft ihre
+Herkunft und die Zugehörigkeit eines ARM-Digests nicht selbst. Neben Tests mit
+GitHub-/HTTP-Nachbildung wurden Adapter und Speicher einmal gegen GitHub auf
+einem temporären Test-Branch getestet (siehe unten). Ein produktiver Workflow,
+Recovery-Auslöser und betriebliche Einrichtung fehlen. Auch die gespeicherte
+Statusdatei ist deshalb noch keine produktive Warteschlange.
 
 ### Nicht publizierender Workflow
 
@@ -124,8 +142,15 @@ ein geeignetes ARM64-Manifest wird in einem eigenen Job gescannt. Index- und
 Scanfehler werden je zweimal nach 60 und 120 Sekunden wiederholt. Jeder Job
 akzeptiert ausschließlich den ersten Run-Attempt, auch bei Wiederholung
 einzelner Jobs. Abhängigkeiten und Binary-Digests sind festgelegt;
-der Token erhält nur `contents: read`. Es werden weder Artefakte noch Status
-veröffentlicht. Der abschließende Job schlägt **absichtlich fehl**, damit
+Scan-Jobs erhalten nur `contents: read`. Der primäre Scan lädt ein
+kurzlebiges Artefakt aus SBOM und Syft-JSON hoch; ein frischer Job prüft dessen
+direkt über `needs.primary.outputs` erhaltene Artefakt-ID, GitHub-Run- und
+Job-Metadaten, Archiv-Digest, Manifest-/Config-Digests und das
+CycloneDX-1.7-Schema mit `actions: read`. Dies demonstriert die
+Same-Run-Bindung, autorisiert aber keine Veröffentlichung: Der ausgeführte
+Commit ist nicht unabhängig als vertrauenswürdig nachgewiesen.
+Der Prüf-Job schlägt daher **absichtlich fehl**. Es werden weder Katalogeinträge
+noch Status veröffentlicht. Der abschließende Job schlägt ebenfalls fehl, damit
 dieser Zwischenstand nicht als abgeschlossener Auftrag erscheint.
 Ein Job- oder Run-Rerun und dieser Workflow selbst bieten noch keine Recovery,
 Warteschlange oder dauerhafte Deduplizierung. Nicht in Produktion verwenden.
@@ -164,6 +189,92 @@ dem Daten-Branch oder anderen schreibbaren Branches ausführen.
 [GitHub-Rulesets und Bypass-Regeln](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 ersetzen keine Prüfung der tatsächlich wirksamen Regeln und Berechtigungen.
 
+Für die spätere Freigabe müssen auch Erstellung, Änderung und Löschung
+anderer Branches und Tags abgedeckt sein, nicht nur bereits vorhandene Refs.
+Die Publisher-App darf keinen Bypass auf `main` oder ausführbaren Refs haben.
+Der Schreibzugang zum Daten-Branch setzt gesonderte Regeln und einen
+vertrauenswürdigen Publisher voraus; dabei müssen direkte und über Rollen
+oder Teams gewährte Bypass-Rechte berücksichtigt werden. Ein Ruleset-Bypass
+gilt für das ganze Ruleset, nicht nur für einen einzelnen Pfad. Insbesondere
+sind ungeschützte Dispatch-Refs oder Umgebungen mit Publisher-Secrets keine
+sichere Alternative. Konkrete Regeln und deren Durchsetzung einschließlich
+Organisationsregeln müssen administrativ geprüft werden.
+Die [Rulesets-API](https://docs.github.com/en/rest/repos/rules) liefert
+`bypass_actors` nur einem Aufrufer mit Schreibrecht auf das Ruleset. Ein
+Publisher-Token mit lediglich `contents: write` kann deshalb die Abwesenheit
+eines Bypass nicht anhand fehlender Felder nachweisen. Schreibrechte auf
+Rulesets dürfen nicht zur Selbstprüfung an den Publisher vergeben werden;
+eine unabhängige administrative Prüfung und laufende Überwachung bleiben nötig.
+
+### Administrative Voraussetzungen vor einer Aktivierung
+
+Read-only-Abfrage vom 10.12.2026: Für `main` und `catalog-data` meldete die
+Regel-API keine wirksamen Regeln; `catalog-data` existierte nicht. Es waren
+keine Environments eingerichtet. Das Repository meldete für `GITHUB_TOKEN`
+standardmäßig Schreibrechte und erlaubte Actions das Erstellen und
+Genehmigen von PRs. Actions waren ohne Einschränkung zulässig; eine
+verpflichtende SHA-Pinnung war nicht eingestellt. Das ist eine Momentaufnahme,
+keine Freigabe.
+
+Vor produktiver Nutzung sind mindestens folgende Punkte unabhängig zu prüfen
+und nach ausdrücklicher Freigabe administrativ einzurichten:
+
+1. **Identitäten:** Eine nur für Issue-Aufträge berechtigte App mit fester
+   numerischer Bot-User-ID und ohne Contents-Schreibrecht; eine separate,
+   ausschließlich für dieses Repository installierte Publisher-App mit
+   `contents: write`, ohne Workflows- oder Ruleset-Verwaltungsrecht. Ob die
+   benötigten GraphQL-Mutationen beziehungsweise Git-Pushes mit dem konkreten
+   Installationstoken und allen geltenden Regeln funktionieren, ist praktisch
+   zu testen. App-ID,
+   Installations-ID und Bot-User-ID sind unterschiedliche Kennungen und
+   müssen jeweils eindeutig administrativ zugeordnet werden.
+2. **Refs:** `main` nur über geprüfte PRs änderbar, ohne Publisher-Bypass.
+   Erstellung, Änderung und Löschung aller anderen ausführbaren Branches und
+   Tags so schützen, dass der Publisher dort keinen fremden Code einbringen
+   oder ausführen lassen kann. `catalog-data` separat initialisieren und
+   Zugriffe beschränken: Ein Ruleset kann Updates für den Publisher per
+   Bypass erlauben; eine davon unabhängige, ebenfalls aktive Regel muss
+   Löschung und nicht-fast-forward Updates ohne Publisher-Bypass verbieten.
+   GitHub [aggregiert mehrere Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets#how-rulesets-interact-with-each-other)
+   für denselben Ref; ein Bypass darf nicht auf die zweite Regel ausgedehnt
+   werden.
+   Die tatsächliche Kombination einschließlich Organisationsregeln und
+   indirekter Rollen-Bypässe ist zu testen.
+3. **Environment und Actions:** Publisher-Schlüssel ausschließlich in einem
+   geschützten Environment, mit explizit ausgewähltem Branch `main` und ohne
+   Tag-Muster; keine Repository-/Org-Secrets mit gleichwertigen Rechten.
+   `Protected branches only` genügt nicht: Ohne Branch-Protection lässt
+   GitHub laut [Dokumentation](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+   alle Branches zu. Den Actions-Standard auf minimale Rechte setzen und
+   PR-Erstellung/-Genehmigung deaktivieren, falls nicht anderweitig benötigt.
+   Das allein begrenzt ausdrücklich angeforderte Workflow-Rechte **nicht**:
+   Schreibberechtigte können laut [GitHub](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#configuring-the-default-github_token-permissions)
+   `permissions` in Workflow-Dateien anpassen. Ausführbare Refs und deren
+   Token-/Secret-Zugriff müssen deshalb zusätzlich abgesichert sein. Ein
+   `main`-Environment erlaubt für sich allein auch keinen ungeprüften
+   `pull_request_target`-Workflow oder Checkout von PR-, Daten- oder
+   sonstigem fremdsteuerbarem Code im privilegierten Job.
+
+Für eine spätere Freigabe kommen insbesondere zwei Ansätze infrage:
+
+1. Eine administrative Prüfung bestätigt Rulesets und Bypass-Rechte,
+   App-Installation und ein Publisher-Environment, das ausschließlich
+   `main` und keine Tags zulässt. Ein vertrauenswürdiger Same-Run-Job erhält
+   daraus erst nach den Prüfungen das Publisher-Token; Ruleset- und
+   Environment-Änderungen werden unabhängig überwacht. Die initiale Prüfung
+   ist kein automatischer Nachweis, dass eine spätere Änderung unterblieben ist.
+2. Eine getrennte, vertrauenswürdige Kontrollinstanz prüft Rulesets und
+   Bypass-Rechte mit den dafür nötigen Rechten und stellt dem Publisher eine
+   kurzlebige Freigabe für einen konkreten Lauf und Commit aus. Ihre
+   Absicherung und Widerrufsstrategie müssen separat entworfen werden.
+
+In beiden Fällen kann GitHub die Regelprüfung und den Daten-Commit nicht als
+eine gemeinsame Transaktion garantieren; Administratoren und Änderungen an
+der Kontrollinstanz bleiben Teil der Vertrauensbasis. Ein separates
+Daten-Repository würde das repositoryweite `contents: write` vom Scanner-Code
+trennen, weicht aber vom beschlossenen Daten-Branch ab und ist nicht beauftragt.
+Keiner dieser Ansätze ist hier aktiviert oder bereits betrieblich nachgewiesen.
+
 Für die vereinbarte Leseschnittstelle auf `catalog-data` erzeugt `scanner.catalog.sbom_path`
 den Pfad `sboms/<registry>/<repository>/sha256-<vollständiger-digest>/<os>/<arch>.cdx.json`.
 Der Helfer veröffentlicht nichts; das Statusschema bleibt offen.
@@ -200,15 +311,137 @@ nachträgliche Auswahl nur anhand des Artefaktnamens genügt nicht. Die
 Jobauswahl verlangt eine vollständige, widerspruchsfreie Seitensammlung
 und einen eindeutigen Namen; der vertrauenswürdige Workflow muss dessen
 Eindeutigkeit garantieren.
+`scanner.provenance` verbindet diese Prüfungen mit einem injizierten
+API-Client und verlangt einen unabhängig vertrauenswürdigen Job-Output.
+Ohne diesen Kontext wird abgewiesen; ein produktiver Provenienz-Adapter und
+die unabhängige Autorisierung des Workflow-Commits fehlen. Insbesondere sind frei übergebene
+Artefakt-IDs oder selbst behauptete Attestierungen kein Herkunftsnachweis.
 
-`scanner.bundle` prüft als vorbereitender, nicht integrierter Baustein ein
+`scanner.bundle` prüft im Staging und im nicht aktivierten Publisher-Baustein ein
 größenbegrenztes ZIP mit genau `syft.json` und `bom.cdx.json`: Archiv-Digest,
 JSON, Manifest-/Config-Digests, Image- und Plattformidentität sowie
 CycloneDX-Schema. Es führt keinen Bundle-Inhalt aus und veröffentlicht nichts.
+Syft-JSON wird auf Identität und eingebettete OCI-Daten geprüft, nicht auf
+ein vollständiges Syft-Schema.
 Das ZIP und sein erwarteter Digest müssen zuvor aus dem authentifizierten
 Scan-Job gebunden sein; die Inhaltsprüfung ersetzt diesen Herkunftsnachweis
 nicht. Validierung fremder Daten und etwaige Parser müssen vor der Vergabe von
 Publisher-Schreibrechten isoliert werden.
+
+`scanner.publisher` verbindet die Prüfungen mit dem atomaren Daten-Commit.
+Ein gespeicherter Scan-Claim kann an eine GitHub-Run-ID gebunden werden; diese
+ID darf für denselben Scan nach Recovery oder Neustart nicht wiederverwendet
+werden. Run-, Job-, Artefakt- und Freigabe-Referenzen werden zusammen mit dem
+SBOM-Erfolg gespeichert. Sie sind keine eigenständig verifizierbare Signatur.
+Der Baustein hat weder Workflow noch Zugangsdaten: Er verlangt unabhängig
+vertrauenswürdige Provider für die Commit-Freigabe, den Same-Run-Job-Output
+und die authentifizierte GitHub-API. Eine zusätzliche Sperre verhindert
+derzeit jede Veröffentlichung: Die Bundleprüfung ist noch nicht von der
+Umgebung mit Publisher-Schreibrechten isoliert. Die Tests des vollständigen
+Veröffentlichungspfads simulieren diese Isolation; sie beweisen sie nicht.
+Auch die Run-ID beim Claim muss aus dem
+vertrauenswürdigen Workflow-Kontext kommen, nicht aus einem Auftrag oder
+Artefakt. Diese Provider, ihre Schutzvoraussetzungen und die dauerhafte
+Aufbewahrung der Freigaben sind noch nicht integriert oder nachgewiesen.
+Die Freigabeprüfung und der anschließende CAS sind keine gemeinsame
+Transaktion; ein zwischenzeitlicher Widerruf bleibt ein Restrisiko.
+
+Für die Isolation ist ein eigener Prüf-Job ohne Publisher-Key auf einem
+frischen, vertrauenswürdigen Runner vorgesehen. Prüf- und Schreibjob dürfen
+keinen langlebigen Runner, Workspace oder veränderbaren Cache teilen; ein
+Runner-Label allein beweist diese Isolation nicht. Erst danach dürfte ein
+anderer, vertrauenswürdiger Job die geprüften SBOM-Bytes zusammen mit einer an
+Run, Claim und Artefakt gebundenen Prüfaussage empfangen und mit Schreibrechten
+ablegen; dieser Job darf das fremde ZIP oder SBOM-JSON nicht erneut parsen.
+GitHub begrenzt
+[Job-Outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs)
+auf 1 MB pro Job, approximiert nach UTF-16; möglicherweise als Secrets
+erkannte Outputs werden ausgelassen und müssen zum Fehler führen.
+
+Der Staging-Workflow überträgt rein lesend eine validierte SBOM als Rohdatei:
+Ein Prüfjob validiert das Same-Run-Bundle und lädt die SBOM als unveränderliches
+Artefakt hoch; ein separater Empfänger lädt dessen ID aus dem direkten
+`needs`-Output und prüft GitHub-Metadaten, Größe und SHA-256. Er entpackt oder
+parst das Dokument nicht. Fehlende, abgelaufene oder abweichende Daten schlagen
+fehl. Die bisherige 256-KiB-Output-Grenze entfällt. Dies ist weder eine
+Commit-Freigabe noch ein produktiver Publisher; die produktive Runner-Isolation
+ist nicht nachgewiesen.
+
+Ein lokaler Scan von
+`docker.io/opensearchproject/opensearch@sha256:acc1f30665727eb5d186fd15f40079615e1c9a0ee9fd3db3a8180f41d9982f51`
+für `linux/amd64` mit Syft 1.57.2 ergab am 10. Dezember 2026 eine mit
+CycloneDX CLI 0.33.1 validierte 1.7-SBOM mit 4.428.368 Bytes und 8.620
+Komponenten. Der echte Bundle-Inhalt durchlief lokal Validierung und
+Dateiübergabe. Am 10. Dezember 2026 speicherte ein Live-Test gegen GitHub die
+SBOM und den Status gemeinsam per `createCommitOnBranch` auf einem temporären
+Branch und las beide unverändert zurück. Ein veralteter erwarteter Head wurde
+abgewiesen. Ein weiterer Test verwendete `GitStore` und `GitHubGitClient`
+mit einem Test-Adapter, der ausschließlich den Daten-Ref auf einen temporären
+Branch umleitete; Initialisierung, Claim, atomarer SBOM-/Status-Commit,
+Readback und die Ablehnung einer Wiederholung gelangen. Das ist kein Test des
+gesperrten Publishers.
+
+Der Workflow verwendet für den Rohdatei-Transport
+[`upload-artifact` ab v7 und `archive: false`](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9)
+und für den Abruf
+[`download-artifact` v8](https://github.com/actions/download-artifact/tree/9000827ccba6bdab643e8b6fd33ac0654aef8333)
+mit `skip-decompress: true`. Der Upload des ursprünglichen ZIP-Bundles
+verwendet weiterhin v4. Die öffentliche
+[REST-Download-API](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
+dokumentiert weiterhin nur das Format `zip`. Ein eigens dafür gestarteter
+[GitHub-Actions-Testlauf](https://github.com/studio1gmbh/image-sbom-catalog/actions/runs/48569048508)
+übertrug die 4.428.368-Byte-SBOM erfolgreich zwischen zwei Jobs anhand der
+Artefakt-ID; Rohdatei-Digest, Länge und API-Metadaten stimmten überein. Das
+Testartefakt läuft nach einem Tag ab. Dieser Test prüfte die Actions, nicht den
+gesamten Issue-Workflow oder eine Publisher-Berechtigung.
+
+Für einen späteren Publisher müssen Artefakt-ID, SBOM-Digest und -Größe direkt
+aus den Outputs des erfolgreichen Prüfjobs desselben ersten Runs kommen.
+Zusätzlich sind authentische Run-/Claim-/Commit-Bindung, unabhängige
+Commit-Freigabe und geschützte Runner und Refs erforderlich; Artefakt-ID und
+Digest allein beweisen weder Producer-Job noch Scanherkunft. Der Empfänger
+müsste die festen Bytes ohne ZIP- oder SBOM-Parsing ablegen und ihren Digest
+vor einer Ausgabe von Schreibrechten vergleichen. Auch diese Skizze ersetzt
+keinen Live-Sicherheitsnachweis. Ein verlorenes oder abgelaufenes Artefakt
+muss sichtbar fehlschlagen und einen neuen Run auslösen.
+
+Weitere bestehende Grenzen sind unabhängig vom Transport: Der Bundle-Helfer
+begrenzt das ZIP auf 161 MiB, das Syft-JSON auf 128 MiB und die SBOM auf
+32 MiB. Die ZIP-Grenze lässt für beide maximal großen Dokumente auch bei
+unwirksamer Kompression Platz. Dieselbe SBOM-Grenze gilt bei Erzeugung,
+Validierung, Rohdatei-Übergabe und Speicherung; größere SBOMs scheitern
+ausdrücklich. Dies sind lokale Ressourcengrenzen, keine GitHub-Grenzen. GitHub
+blockiert reguläre Git-Dateien über
+[100 MiB](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github);
+die maximal nutzbare Größe der GraphQL-Mutation ist nicht ermittelt. Eine
+Anfrage mit einer SBOM von genau 32 MiB erhielt im Live-Test HTTP 504; ihr
+Ausgang war unbekannt. Die 32-MiB-Grenze darf deshalb nicht allein mit dem
+GraphQL-Adapter zugesichert werden.
+
+Der alternative, ausdrücklich zu wählende `GitHubGitPushClient` erstellt den
+Commit aus dem erwarteten Parent in einem isolierten Bare-Repository und
+überträgt ihn mit einem expliziten Git-Lease für diesen Ref. Der Push
+veröffentlicht SBOM und Status in einem Commit; Dateien des Daten-Branches
+werden nicht ausgecheckt oder ausgeführt. Git und seine HTTPS-Helfer müssen
+über vertrauenswürdige absolute Pfade bereitgestellt werden. Nach jedem
+Push-Fehler ist der Ausgang unbekannt und vor jeder Wiederholung durch erneutes
+Lesen abzugleichen. Git-Commits sind anders als GitHub-API-Commits nicht
+automatisch von GitHub signiert; Schutzregeln und das konkrete App-Token
+müssen den Push ausdrücklich erlauben. Die Klasse aktiviert keinen Publisher.
+
+Ein [GitHub-Actions-Livetest](https://github.com/studio1gmbh/image-sbom-catalog/actions/runs/48571737466)
+übertrug eine synthetisch erweiterte, CycloneDX-1.7-validierte OpenSearch-SBOM
+mit genau 33.554.432 Bytes als Rohartefakt zwischen Jobs; Länge, Hash und
+API-Metadaten stimmten. Derselbe Dateiinhalt wurde über das Git-Push-Backend
+auf einem Test-Branch atomar mit Status gespeichert und bytegleich
+zurückgelesen. Ein konkurrierender Commit zwischen Fetch und Push wurde
+beim Live-Test nicht überschrieben. Lokal bestand zusätzlich ein
+unkomprimiertes Bundle von 167.772.376 Bytes aus einer künstlich aufgefüllten
+128-MiB-Syft-Datei und der 32-MiB-SBOM die Validierung. Die
+GitHub-Test-Branches wurden gelöscht;
+das Testartefakt läuft nach einem Tag ab. Ein vollständiger produktiver
+Issue-/Recovery-/Publisher-Lauf und eine administrative Schutzprüfung wurden
+nicht durchgeführt.
 
 Ein späterer dauerhafter Status muss Scan- und Index-Zusatzaufgaben getrennt
 führen. Änderungen an Status und Ergebnissen benötigen atomare,
@@ -231,6 +464,34 @@ Ereignisverlust: Das Ereignis kann noch verarbeitet werden. Erneute Erstellung
 und Deduplizierung benötigen deshalb eine zuverlässige Abstimmung mit dem
 dauerhaften Zustand. Der Helfer ruft keine GitHub-API auf, erstellt kein Issue
 und startet keine Wiederaufnahme.
+
+Der GraphQL-Speicheradapter verwendet eine einzige Mutation
+[`createCommitOnBranch`](https://docs.github.com/en/graphql/reference/commits#createcommitonbranch)
+mit `expectedHeadOid` und gemeinsamen Dateiänderungen. Der separate
+Git-Push-Adapter verwendet stattdessen einen erwarteten alten Ref und einen
+gemeinsamen Commit. Ein `force: false` bei einem REST-Ref-Update ist kein
+Ersatz für diesen erwarteten alten Stand.
+Konflikte erfordern erneutes Lesen und Planen; nach einem Timeout ist der
+Ausgang unbekannt und muss vor einer Wiederholung geklärt werden. Ein
+rollen- und regelsicher vor Rücksetzung geschützter Daten-Ref ist zusätzlich
+nötig: Ein identischer Head nach einer zwischenzeitlichen Rücksetzung (ABA)
+ist mit wertbasiertem CAS nicht erkennbar.
+
+Die atomare Speicherroutine validiert weder Scanherkunft noch SBOM-Inhalt;
+`commit_scan_unchecked` ist ausdrücklich **kein sicherer Publisher**. Sie
+setzt für das Fencing auf denselben erwarteten Daten-Head wie die Recovery:
+Eine abgelaufene Lease berechtigt zur Recovery, widerruft den Claim aber nicht
+allein durch Zeitablauf. Der erfolgreiche CAS für Recovery oder atomare
+SBOM-/Statusveröffentlichung gewinnt; danach schlägt der andere fehl und muss
+neu planen. So kann auch ein verspäteter Scan vor einer Recovery noch gewinnen,
+aber nach einer bereits gespeicherten Recovery nicht mehr veröffentlichen.
+Alle Writer müssen dieses Protokoll einhalten und Claim-IDs eindeutig
+vergeben; Rücksetzungen des Daten-Refs bleiben ausgeschlossen. Eine
+zuverlässige Uhr ist weiterhin für sinnvolle Wiederholungsfristen und
+Recovery-Verfügbarkeit notwendig, aber nicht für das Fencing konkurrierender
+Commits. Vor Aktivierung braucht es authentifizierte API- und Workflow-Kontexte,
+Bundle-Prüfung, sichere Verwaltung der Schreibrechte und Tests gegen GitHub.
+Kein Erfolg darf aus den lokalen Fake-API-Tests abgeleitet werden.
 
 ## Lizenz
 
