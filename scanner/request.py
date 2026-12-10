@@ -3,16 +3,7 @@
 import json
 import sys
 
-from scanner.scan import DIGEST, ROOT, ScanError, validate_request
-
-
-def no_duplicate_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ScanError("Duplicate JSON field")
-        result[key] = value
-    return result
+from scanner.scan import DIGEST, ROOT, ScanError, no_duplicate_keys, validate_request
 
 
 def parse_request(body, allowlist):

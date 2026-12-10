@@ -28,6 +28,15 @@ class ScanError(Exception):
     pass
 
 
+def no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ScanError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
 def validate_request(registry, repository, digest, platform, allowlist):
     if registry != "docker.io":
         raise ScanError("Only canonical registry docker.io is supported")
@@ -59,12 +68,25 @@ def decode_verified(encoded, expected_digest):
         raw = base64.b64decode(encoded, validate=True)
         if "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest:
             raise ScanError("Image metadata digest mismatch")
-        result = json.loads(raw)
-    except (ValueError, TypeError) as exc:
+        result = json.loads(raw, object_pairs_hook=no_duplicate_keys)
+    except (ValueError, TypeError, RecursionError) as exc:
         raise ScanError("Invalid image metadata") from exc
     if not isinstance(result, dict):
         raise ScanError("Invalid image metadata")
     return result
+
+
+def validate_platform_details(platform, details):
+    if not isinstance(details, dict) or platform not in ("linux/amd64", "linux/arm64"):
+        raise ScanError("Invalid image platform metadata")
+    if (details.get("os"), details.get("architecture")) != tuple(platform.split("/")):
+        raise ScanError("Image platform does not match request")
+    baseline_variants = (None, "", "v1") if platform == "linux/amd64" else (None, "", "8", "v8", "v8.0")
+    if (details.get("variant") not in baseline_variants
+            or details.get("os.version") not in (None, "")
+            or details.get("os.features") not in (None, [])
+            or details.get("features") not in (None, [])):
+        raise ScanError("Image platform qualifiers cannot be represented in the catalog")
 
 
 def validate_outputs(syft, bom, registry, repository, digest, platform):
@@ -83,10 +105,8 @@ def validate_outputs(syft, bom, registry, repository, digest, platform):
         if manifest["schemaVersion"] != 2 or manifest["mediaType"] not in MANIFEST_TYPES:
             raise ScanError("Digest does not identify a supported image manifest")
         config = decode_verified(metadata["config"], manifest["config"]["digest"])
-        if (config["os"], config["architecture"]) != tuple(platform.split("/")):
-            raise ScanError("Image platform does not match request")
-        if (metadata["os"], metadata["architecture"]) != tuple(platform.split("/")):
-            raise ScanError("Scanner platform does not match request")
+        validate_platform_details(platform, config)
+        validate_platform_details(platform, metadata)
     except (KeyError, TypeError) as exc:
         raise ScanError("Incomplete scanner output") from exc
 

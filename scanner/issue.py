@@ -16,8 +16,8 @@ def parse_issue_event(event, expected_bot_id, allowlist):
         author = issue["user"]
         sender = event["sender"]
         if (event["action"] != "opened" or "pull_request" in issue
-                or author["type"] != "Bot" or author["id"] != expected_bot_id
-                or sender["type"] != "Bot" or sender["id"] != expected_bot_id):
+                or author["type"] != "Bot" or type(author["id"]) is not int or author["id"] != expected_bot_id
+                or sender["type"] != "Bot" or type(sender["id"]) is not int or sender["id"] != expected_bot_id):
             raise ScanError("Issue event is not from the configured requester")
         return parse_request(issue["body"], allowlist)
     except (KeyError, TypeError) as exc:

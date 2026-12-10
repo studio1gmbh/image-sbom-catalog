@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 
 from scanner.request import no_duplicate_keys
-from scanner.scan import DIGEST, MANIFEST_TYPES, REPOSITORY, ScanError, validate_request
+from scanner.scan import DIGEST, MANIFEST_TYPES, REPOSITORY, ScanError, validate_platform_details, validate_request
 
 
 INDEX_TYPES = {
@@ -66,6 +66,7 @@ def resolve_arm64(registry, repository, manifest_digest, platform, index_digest,
             raise ScanError("Digest does not identify a supported image index")
         primary_found = False
         candidates = set()
+        unsupported_arm = False
         for descriptor in index["manifests"]:
             if not isinstance(descriptor, dict):
                 raise ScanError("Invalid index descriptor")
@@ -79,14 +80,24 @@ def resolve_arm64(registry, repository, manifest_digest, platform, index_digest,
             if descriptor.get("mediaType") not in MANIFEST_TYPES or not isinstance(digest, str) or not DIGEST.fullmatch(digest):
                 raise ScanError("Invalid image manifest descriptor")
             if (os_name + "/" + arch == platform and digest == manifest_digest):
+                validate_platform_details(platform, image_platform)
                 primary_found = True
             if arch == "arm64":
-                candidates.add(digest)
+                try:
+                    validate_platform_details("linux/arm64", image_platform)
+                except ScanError:
+                    unsupported_arm = True
+                else:
+                    candidates.add(digest)
         if not primary_found:
             raise ScanError("Requested manifest and platform are not in index")
+        if platform == "linux/arm64":
+            return None
         if len(candidates) > 1:
             raise ScanError("Image index has ambiguous ARM64 manifests")
-        if platform == "linux/arm64" or not candidates:
+        if not candidates and unsupported_arm:
+            raise ScanError("ARM64 index variants cannot be represented in the catalog")
+        if not candidates:
             return None
         return next(iter(candidates))
     except (KeyError, TypeError, ValueError, RecursionError) as exc:

@@ -67,11 +67,31 @@ class RequestAndIndexTests(unittest.TestCase):
 
     def test_no_arm_and_nondefault_variant(self):
         raw, digest = index_bytes([descriptor(AMD, "amd64"), descriptor(ARM, "arm64", "v9")])
+        with self.assertRaises(ScanError):
+            resolve_arm64("docker.io", "library/redis", AMD, "linux/amd64",
+                          digest, ALLOWLIST, lambda repository, index_digest: raw)
+        raw, digest = index_bytes([descriptor(AMD, "amd64", "v1"), descriptor(ARM, "arm64", "v8"),
+                                   descriptor("sha256:" + "d" * 64, "arm64", "v9")])
         self.assertEqual(resolve_arm64("docker.io", "library/redis", AMD, "linux/amd64",
                                        digest, ALLOWLIST, lambda repository, index_digest: raw), ARM)
+        for variant in ("8", "v8.0"):
+            raw, digest = index_bytes([descriptor(AMD, "amd64"), descriptor(ARM, "arm64", variant)])
+            self.assertEqual(resolve_arm64("docker.io", "library/redis", AMD, "linux/amd64",
+                                           digest, ALLOWLIST, lambda repository, index_digest: raw), ARM)
         raw, digest = index_bytes([descriptor(AMD, "amd64")])
         self.assertIsNone(resolve_arm64("docker.io", "library/redis", AMD, "linux/amd64",
                                         digest, ALLOWLIST, lambda repository, index_digest: raw))
+
+    def test_unrepresentable_primary_or_arm_features_are_rejected(self):
+        primary = descriptor(AMD, "amd64", "v3")
+        arm_features = descriptor(ARM, "arm64", "v8")
+        arm_features["platform"]["os.features"] = ["feature"]
+        for manifests in ([primary, descriptor(ARM, "arm64", "v8")],
+                          [descriptor(AMD, "amd64"), arm_features]):
+            raw, digest = index_bytes(manifests)
+            with self.subTest(manifests=manifests), self.assertRaises(ScanError):
+                resolve_arm64("docker.io", "library/redis", AMD, "linux/amd64",
+                              digest, ALLOWLIST, lambda repository, index_digest: raw)
 
     def test_refuses_untrusted_registry_paths_and_redirects(self):
         with self.assertRaises(ScanError):

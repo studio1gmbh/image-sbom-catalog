@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scanner.scan import ScanError, run_scan, run_scan_with_retries, validate_outputs, validate_request
+from scanner.scan import ScanError, decode_verified, run_scan, run_scan_with_retries, validate_outputs, validate_request
 
 
 def encoded(value):
@@ -16,8 +16,8 @@ def encoded(value):
     return base64.b64encode(raw).decode(), "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def outputs():
-    config, config_digest = encoded({"os": "linux", "architecture": "amd64"})
+def outputs(architecture="amd64", **qualifiers):
+    config, config_digest = encoded(dict({"os": "linux", "architecture": architecture}, **qualifiers))
     manifest, digest = encoded({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -27,7 +27,7 @@ def outputs():
         "type": "image", "name": "docker.io/library/redis", "version": digest,
         "metadata": {
             "manifestDigest": digest, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "manifest": manifest, "config": config, "os": "linux", "architecture": "amd64",
+            "manifest": manifest, "config": config, "os": "linux", "architecture": architecture,
         },
     }}
     bom = {"bomFormat": "CycloneDX", "specVersion": "1.7", "metadata": {
@@ -79,6 +79,21 @@ class ScanTests(unittest.TestCase):
                 validate_outputs(source, sbom, "docker.io", "library/redis", digest, "linux/amd64")
         with self.assertRaises(ScanError):
             validate_outputs(syft, bom, "docker.io", "library/redis", digest, "linux/arm64")
+
+    def test_unsupported_platform_qualifiers_are_not_staged(self):
+        for arch, variant in (("amd64", "v1"), ("arm64", "v8"), ("arm64", "v8.0"), ("arm64", "8")):
+            syft, bom, digest = outputs(arch, variant=variant)
+            validate_outputs(syft, bom, "docker.io", "library/redis", digest, "linux/" + arch)
+        for arch, qualifiers in (("amd64", {"variant": "v3"}), ("arm64", {"variant": "v9"}),
+                                 ("arm64", {"variant": "v8.1"}),
+                                 ("amd64", {"os.features": ["feature"]}),
+                                 ("amd64", {"os.version": "specific"})):
+            syft, bom, digest = outputs(arch, **qualifiers)
+            with self.subTest(arch=arch, qualifiers=qualifiers), self.assertRaises(ScanError):
+                validate_outputs(syft, bom, "docker.io", "library/redis", digest, "linux/" + arch)
+        raw = b'{"os":"linux","architecture":"arm64","variant":"v9","variant":"v8"}'
+        with self.assertRaises(ScanError):
+            decode_verified(base64.b64encode(raw).decode(), "sha256:" + hashlib.sha256(raw).hexdigest())
 
     def test_only_stages_after_schema_validation(self):
         syft, bom, digest = outputs()

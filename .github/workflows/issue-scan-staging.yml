@@ -1,0 +1,90 @@
+name: Issue scan staging (not published)
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+
+jobs:
+  request:
+    runs-on: ubuntu-24.04
+    outputs:
+      registry: ${{ steps.request.outputs.registry }}
+      repository: ${{ steps.request.outputs.repository }}
+      manifest_digest: ${{ steps.request.outputs.manifest_digest }}
+      platform: ${{ steps.request.outputs.platform }}
+      index_digest: ${{ steps.request.outputs.index_digest }}
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: request
+        env:
+          SCANNER_REQUESTER_BOT_ID: ${{ vars.SCANNER_REQUESTER_BOT_ID }}
+        run: python3 -m scanner.workflow issue
+
+  primary:
+    needs: request
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - uses: ./
+        with:
+          registry: ${{ needs.request.outputs.registry }}
+          repository: ${{ needs.request.outputs.repository }}
+          manifest-digest: ${{ needs.request.outputs.manifest_digest }}
+          platform: ${{ needs.request.outputs.platform }}
+
+  index:
+    needs: request
+    if: ${{ needs.request.outputs.index_digest != '' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      arm64_digest: ${{ steps.index.outputs.arm64_digest }}
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - id: index
+        env:
+          IMAGE_REGISTRY: ${{ needs.request.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.request.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.request.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.request.outputs.platform }}
+          IMAGE_INDEX_DIGEST: ${{ needs.request.outputs.index_digest }}
+        run: python3 -m scanner.workflow index
+
+  supplemental-arm64:
+    needs: [request, index]
+    if: ${{ needs.index.outputs.arm64_digest != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$GITHUB_RUN_ATTEMPT" = 1 && test "$GITHUB_REF" = refs/heads/main && test "$GITHUB_EVENT_NAME" = issues
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - uses: ./
+        with:
+          registry: ${{ needs.request.outputs.registry }}
+          repository: ${{ needs.request.outputs.repository }}
+          manifest-digest: ${{ needs.index.outputs.arm64_digest }}
+          platform: linux/arm64
+
+  not-published:
+    if: ${{ always() }}
+    needs: [request, primary, index, supplemental-arm64]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo 'This is a staging-only workflow. No SBOM or durable status was published.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Publication, durable status and recovery are not implemented.' >&2
+          exit 1
