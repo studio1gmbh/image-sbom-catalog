@@ -1,0 +1,13 @@
+{
+  "docker_hub_namespaces": ["s1kom"],
+  "docker_hub_repositories": [
+    "library/rabbitmq",
+    "library/redis",
+    "library/mariadb",
+    "library/nginx",
+    "dunglas/mercure",
+    "gotenberg/gotenberg",
+    "opensearchproject/opensearch",
+    "cars10/elasticvue"
+  ]
+}

@@ -1,0 +1,40 @@
+name: Stage image SBOM
+description: Scan and validate one allowlisted immutable Docker Hub image without publishing it.
+inputs:
+  registry:
+    description: Canonical registry, currently docker.io
+    required: true
+  repository:
+    description: Canonical Docker Hub repository
+    required: true
+  manifest-digest:
+    description: Full platform-specific sha256 manifest digest
+    required: true
+  platform:
+    description: linux/amd64 or linux/arm64
+    required: true
+outputs:
+  sbom-path:
+    description: Local staged CycloneDX JSON path, not a published catalog entry
+    value: ${{ steps.scan.outputs.sbom-path }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        IMAGE_REGISTRY: ${{ inputs.registry }}
+        IMAGE_REPOSITORY: ${{ inputs.repository }}
+        IMAGE_MANIFEST_DIGEST: ${{ inputs.manifest-digest }}
+        IMAGE_PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        directory="$(mktemp -d "${RUNNER_TEMP:?}/image-sbom.XXXXXXXX")"
+        python3 "$GITHUB_ACTION_PATH/scanner/scan.py" \
+          --registry "$IMAGE_REGISTRY" \
+          --repository "$IMAGE_REPOSITORY" \
+          --manifest-digest "$IMAGE_MANIFEST_DIGEST" \
+          --platform "$IMAGE_PLATFORM" \
+          --retry \
+          --output "$directory/bom.cdx.json"
+        printf 'sbom-path=%s\n' "$directory/bom.cdx.json" >> "$GITHUB_OUTPUT"
