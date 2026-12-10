@@ -10,7 +10,8 @@ COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z")
 
 
-def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository_id, head_sha, event):
+def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository_id, head_sha, event,
+                            *, head_branch="main"):
     """Check trusted GitHub API data against independently trusted workflow context.
 
     The caller must fetch the current run, verify the expected commit is trusted,
@@ -19,6 +20,7 @@ def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository
     if (any(type(value) is not int or value <= 0 for value in (run_id, workflow_id, repository_id))
             or not isinstance(head_sha, str) or not COMMIT.fullmatch(head_sha)
             or not isinstance(workflow_path, str) or not WORKFLOW_PATH.fullmatch(workflow_path)
+            or not isinstance(head_branch, str) or not head_branch or len(head_branch) > 256
             or event not in ("issues", "workflow_dispatch", "schedule")):
         raise ScanError("Invalid trusted workflow expectations")
     try:
@@ -26,7 +28,7 @@ def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository
                 or type(run["workflow_id"]) is not int or run["workflow_id"] != workflow_id
                 or run["path"] != workflow_path or run["event"] != event
                 or type(run["run_attempt"]) is not int or run["run_attempt"] != 1
-                or run["head_branch"] != "main" or run["head_sha"] != head_sha
+                or run["head_branch"] != head_branch or run["head_sha"] != head_sha
                 or type(run["repository"]["id"]) is not int or run["repository"]["id"] != repository_id
                 or type(run["head_repository"]["id"]) is not int or run["head_repository"]["id"] != repository_id):
             raise ScanError("Run metadata does not match the trusted first attempt")
@@ -34,7 +36,7 @@ def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository
         raise ScanError("Incomplete run metadata") from exc
 
 
-def verify_producer_job(job, job_id, run_id, head_sha, job_name):
+def verify_producer_job(job, job_id, run_id, head_sha, job_name, *, head_branch="main"):
     """Verify an authenticated job API response, not an artifact-to-job binding.
 
     The caller must separately authenticate the run and its trusted workflow,
@@ -43,6 +45,7 @@ def verify_producer_job(job, job_id, run_id, head_sha, job_name):
     """
     if (any(type(value) is not int or value <= 0 for value in (job_id, run_id))
             or not isinstance(head_sha, str) or not COMMIT.fullmatch(head_sha)
+            or not isinstance(head_branch, str) or not head_branch or len(head_branch) > 256
             or not isinstance(job_name, str) or not job_name or len(job_name) > 256
             or "\n" in job_name or "\r" in job_name):
         raise ScanError("Invalid trusted producer expectations")
@@ -50,7 +53,7 @@ def verify_producer_job(job, job_id, run_id, head_sha, job_name):
         if (type(job["id"]) is not int or job["id"] != job_id
                 or type(job["run_id"]) is not int or job["run_id"] != run_id
                 or type(job["run_attempt"]) is not int or job["run_attempt"] != 1
-                or job["head_sha"] != head_sha or job["head_branch"] != "main"
+                or job["head_sha"] != head_sha or job["head_branch"] != head_branch
                 or job["name"] != job_name or job["status"] != "completed"
                 or job["conclusion"] != "success"):
             raise ScanError("Job metadata does not match the successful first-attempt producer")
@@ -58,7 +61,7 @@ def verify_producer_job(job, job_id, run_id, head_sha, job_name):
         raise ScanError("Incomplete producer job metadata") from exc
 
 
-def select_producer_job(pages, run_id, head_sha, job_name):
+def select_producer_job(pages, run_id, head_sha, job_name, *, head_branch="main"):
     """Select one producer from a complete, authenticated attempt-1 job listing.
 
     The caller must fetch every page from the expected repository and run.
@@ -94,7 +97,7 @@ def select_producer_job(pages, run_id, head_sha, job_name):
     if len(candidates) != 1:
         raise ScanError("Producer job name is missing or ambiguous")
     job = candidates[0]
-    verify_producer_job(job, job["id"], run_id, head_sha, job_name)
+    verify_producer_job(job, job["id"], run_id, head_sha, job_name, head_branch=head_branch)
     return job["id"]
 
 

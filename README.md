@@ -155,6 +155,71 @@ dieser Zwischenstand nicht als abgeschlossener Auftrag erscheint.
 Ein Job- oder Run-Rerun und dieser Workflow selbst bieten noch keine Recovery,
 Warteschlange oder dauerhafte Deduplizierung. Nicht in Produktion verwenden.
 
+## Manueller Read-only-Test mit einem eigenen Issue
+
+`.github/workflows/manual-scan-test.yml` ist ein **separater manueller Test**,
+kein produktiver Auftragsweg. Nur GitHub-Nutzer `Alanin` (fest geprüfte
+numerische User-ID `1335755`) darf ihn starten und muss selbst Autor des
+ausgewählten offenen Issues sein. Titel: exakt `[SBOM TEST]`. Ein PR, ein
+Bot-Autor, ein anderer Nutzer, eine fehlende Bestätigung oder ein Run-Rerun
+wird abgelehnt. Zum Wiederholen einen neuen Dispatch starten.
+Die ID wurde über die öffentliche GitHub-User-API ermittelt; weitere Nutzer
+erfordern eine geprüfte Codeänderung, keine frei eingebbare ID.
+
+1. Im Repository ein offenes Issue mit Titel `[SBOM TEST]` erstellen. Den Body
+   **ohne Markdown-Codeblock** als reines JSON eintragen, beispielsweise:
+
+   ```json
+   {
+     "registry": "docker.io",
+     "repository": "opensearchproject/opensearch",
+     "manifest-digest": "sha256:acc1f30665727eb5d186fd15f40079615e1c9a0ee9fd3db3a8180f41d9982f51",
+     "platform": "linux/amd64"
+   }
+   ```
+
+   Dies ist ein zuvor gescanntes AMD64-Manifest, kein aktueller Tag. Alternativ
+   einen anderen freigegebenen plattformspezifischen Digest angeben. Dieser
+   Einzelplattform-Test akzeptiert bewusst keinen `index-digest`.
+2. **Bereitstellungsvoraussetzung:** GitHub registriert `workflow_dispatch`
+   erst, wenn die Workflowdatei auf dem Default-Branch vorhanden ist.
+   Ein Push nur auf den PR-Branch macht diesen neuen Workflow daher noch
+   nicht startbar. Die Bereitstellung auf `main` erfordert eine separate
+   Freigabe bzw. einen Merge; sie wird durch diese Implementierung nicht vorgenommen.
+3. Nach dieser Bereitstellung unter Actions → **Manual image SBOM test
+   (read-only)** → Run workflow den geprüften Branch (`main` oder
+   `alanin-oeffentlicher-image-scanner`) wählen, Issue-Nummer eintragen und die
+   Read-only-Bestätigung aktivieren. Alternativ, `123` durch die echte Nummer ersetzen:
+
+   ```sh
+   gh workflow run manual-scan-test.yml \
+     --repo studio1gmbh/image-sbom-catalog \
+     --ref alanin-oeffentlicher-image-scanner \
+     -f issue_number=123 -f confirm=true
+   ```
+
+Der Eingang liest **den zum Abrufzeitpunkt aktuellen Issue-Body**, auch nach
+Edits, ausdrücklich als manuellen Testinput. Er wird nie als ursprüngliches
+Bot-Ereignis oder Recovery-Nachweis verwendet. Strenge JSON-/Allowlist-Prüfung,
+digestgebundener Scan und CycloneDX-1.7-/OCI-Prüfung bleiben unverändert.
+Ein separater Read-only-Job prüft die direkt vom Scan-Job übergebene
+Same-Run-Artefakt-ID, GitHub-Run-/Job-Metadaten, Archivhash und Bundle-Inhalt.
+Nach erfolgreicher Prüfung liegt `sbom.cdx.json` als Rohdatei-Artefakt vor;
+das Scan-Bundle ist bis dahin nicht als validiert zu betrachten. Artefakte
+sind öffentlich und werden nach einem Tag gelöscht.
+
+Alle Jobs besitzen ausschließlich Leserechte (`contents: read`, im
+Eingangsjob zusätzlich `issues: read`, im Prüfjob `actions: read`);
+verwendet wird nur das kurzlebige `github.token`, keine konfigurierten Secrets.
+Der explizite Artefakt-Upload ist der einzige Ergebnis-Schreibweg.
+Ein grüner Testlauf bedeutet **nur Scan und Artefaktprüfung**, keinen
+Katalog-/Status-Erfolg. Kein Publisher, Datenbranch, Issue-Kommentar oder
+dauerhafter Auftragsstatus wird geschrieben. Der Test autorisiert keinen
+Commit für die Produktion und ersetzt weder Branchschutz noch eine
+unabhängige Herkunftsfreigabe. Die produktive Publisher-Sperre bleibt bestehen.
+Dieser manuelle Gesamtworkflow wurde lokal mit Fake-API-/Bundle-Tests geprüft,
+aber noch nicht auf GitHub ausgeführt.
+
 ## Noch offen
 
 Produktiver Issue-Workflow, dauerhafte Veröffentlichung, Deduplizierung,
