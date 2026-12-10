@@ -34,6 +34,70 @@ def verify_first_attempt_run(run, run_id, workflow_id, workflow_path, repository
         raise ScanError("Incomplete run metadata") from exc
 
 
+def verify_producer_job(job, job_id, run_id, head_sha, job_name):
+    """Verify an authenticated job API response, not an artifact-to-job binding.
+
+    The caller must separately authenticate the run and its trusted workflow,
+    obtain job_id for that run from GitHub, and bind the artifact ID to this
+    producer using the trusted workflow's first-attempt job output.
+    """
+    if (any(type(value) is not int or value <= 0 for value in (job_id, run_id))
+            or not isinstance(head_sha, str) or not COMMIT.fullmatch(head_sha)
+            or not isinstance(job_name, str) or not job_name or len(job_name) > 256
+            or "\n" in job_name or "\r" in job_name):
+        raise ScanError("Invalid trusted producer expectations")
+    try:
+        if (type(job["id"]) is not int or job["id"] != job_id
+                or type(job["run_id"]) is not int or job["run_id"] != run_id
+                or type(job["run_attempt"]) is not int or job["run_attempt"] != 1
+                or job["head_sha"] != head_sha or job["head_branch"] != "main"
+                or job["name"] != job_name or job["status"] != "completed"
+                or job["conclusion"] != "success"):
+            raise ScanError("Job metadata does not match the successful first-attempt producer")
+    except (KeyError, TypeError) as exc:
+        raise ScanError("Incomplete producer job metadata") from exc
+
+
+def select_producer_job(pages, run_id, head_sha, job_name):
+    """Select one producer from a complete, authenticated attempt-1 job listing.
+
+    The caller must fetch every page from the expected repository and run.
+    Trusted workflow design must also guarantee producer job-name uniqueness.
+    This does not associate an artifact with the selected job.
+    """
+    if not isinstance(pages, list) or not pages:
+        raise ScanError("Missing producer job pages")
+    jobs = []
+    total = None
+    for page in pages:
+        if (not isinstance(page, dict) or type(page.get("total_count")) is not int
+                or page["total_count"] < 0 or not isinstance(page.get("jobs"), list)
+                or len(page["jobs"]) > 100):
+            raise ScanError("Invalid producer job page")
+        if total is None:
+            total = page["total_count"]
+        if page["total_count"] != total:
+            raise ScanError("Inconsistent producer job page totals")
+        jobs.extend(page["jobs"])
+    if len(jobs) != total:
+        raise ScanError("Incomplete producer job pages")
+    ids = set()
+    candidates = []
+    for job in jobs:
+        if not isinstance(job, dict) or type(job.get("id")) is not int or job["id"] <= 0:
+            raise ScanError("Invalid producer job listing")
+        if job["id"] in ids:
+            raise ScanError("Duplicate producer job listing")
+        ids.add(job["id"])
+        if job.get("name") == job_name:
+            candidates.append(job)
+    if len(candidates) != 1:
+        raise ScanError("Producer job name is missing or ambiguous")
+    job = candidates[0]
+    verify_producer_job(job, job["id"], run_id, head_sha, job_name)
+    return job["id"]
+
+
 def verify_artifact_metadata(artifact, artifact_id, run_id, repository_id, head_sha):
     """Compare GitHub API metadata with trusted, independently supplied expectations.
 

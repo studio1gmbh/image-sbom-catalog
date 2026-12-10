@@ -7,6 +7,8 @@ Commit every transition atomically with compare-and-swap before acting on it.
 Each attempted claim needs a caller-generated unique claim ID, including claims
 that lose a compare-and-swap race. The publisher must also enforce the active
 fence when committing side effects; state transitions alone cannot do that.
+The task's ``run`` is only a local restart generation, not a GitHub run ID;
+``attempt`` counts task tries, not GitHub workflow-run attempts.
 Index resolution records either a selected ARM manifest or an explicit absence;
 selected ARM manifests use the same scan identity as primary scans. Resolution
 and scan publication are separate tasks. This module performs neither action.

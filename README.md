@@ -1,6 +1,6 @@
 # Image SBOM Catalog
 
-Ein öffentlicher, wiederverwendbarer Katalog von CycloneDX-Software-Stücklisten (SBOMs) für öffentliche Container-Images.
+Ein öffentlicher, wiederverwendbarer Katalog von CycloneDX-1.7-JSON-Software-Stücklisten (SBOMs) für öffentliche Container-Images.
 
 ## Ziel
 
@@ -21,7 +21,10 @@ Ergebnis ist **kein** Katalogeintrag und kein erfolgreicher öffentlicher Auftra
 
 Voraussetzungen sind Python 3.9 oder neuer, [Syft](https://github.com/anchore/syft)
 und die [CycloneDX CLI](https://github.com/CycloneDX/cyclonedx-cli). Der Kern
-wurde mit Syft 1.57.2 und CycloneDX CLI 0.33.1 geprüft.
+wurde mit Syft 1.57.2 und CycloneDX CLI 0.33.1 geprüft. Syft wird ausdrücklich
+mit `cyclonedx-json@1.7` aufgerufen; andere deklarierte Versionen werden
+abgelehnt und das Ergebnis gegen das CycloneDX-1.7-Schema validiert. Ein Import
+in die konkrete Dependency-Track-Instanz wurde noch nicht getestet.
 
 ```sh
 python3 scanner/scan.py \
@@ -176,15 +179,27 @@ Zuordnung bei Wiederholungen eines Runs müssen vor Aktivierung verifiziert
 werden: Der Publisher darf nur Attempt 1 annehmen; Recovery und manueller
 Neustart erzeugen einen neuen Workflow-Run statt einzelne Jobs erneut
 auszuführen. Der Recovery-Auslöser ist noch nicht implementiert.
-`scanner.artifact` enthält einzelne Prüfungen für Run-/Artefaktmetadaten und
-Archiv-Digest, holt jedoch keine GitHub-Daten und authentifiziert weder den
-Producer-Job noch den vertrauenswürdigen Commit. Eine Artefakt-ID oder ein
+`scanner.artifact` enthält einzelne Prüfungen für Run-, Producer-Job- und
+Artefaktmetadaten sowie den Archiv-Digest, holt jedoch keine GitHub-Daten und
+authentifiziert weder die Herkunft der API-Antworten noch den vertrauenswürdigen
+Commit oder die Zuordnung einer Artefakt-ID zum Producer-Job. Die Jobprüfung
+verlangt insbesondere denselben Run und Commit sowie einen erfolgreichen
+Attempt 1. Eine Artefakt-ID oder ein
 Digest allein beweist nicht die korrekte Erzeugung der SBOM. Der Scanprozess
 und seine Abhängigkeiten bleiben Teil
 der Vertrauensbasis. Optional überprüfte
 [Artifact Attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
 können die Herkunft zusätzlich belegen, beweisen aber keine inhaltliche
 Korrektheit.
+[GitHubs Job-API](https://docs.github.com/en/rest/actions/workflow-jobs)
+enthält Run-ID, Attempt, Commit, Namen und Abschlussstatus; die
+[Artefakt-API](https://docs.github.com/en/rest/actions/artifacts) weist das
+Artefakt einem Run, aber keinem Producer-Job-Attempt zu. Die fehlende Bindung
+muss daher aus einem vertrauenswürdigen Workflow-Kontext kommen; eine
+nachträgliche Auswahl nur anhand des Artefaktnamens genügt nicht. Die
+Jobauswahl verlangt eine vollständige, widerspruchsfreie Seitensammlung
+und einen eindeutigen Namen; der vertrauenswürdige Workflow muss dessen
+Eindeutigkeit garantieren.
 
 `scanner.bundle` prüft als vorbereitender, nicht integrierter Baustein ein
 größenbegrenztes ZIP mit genau `syft.json` und `bom.cdx.json`: Archiv-Digest,
@@ -206,7 +221,16 @@ Eine Recovery darf nicht ungeprüft den aktuellen Body eines zwischenzeitlich
 editierten Issues als ursprünglichen Bot-Auftrag übernehmen: Der validierte
 Ereignis-Snapshot muss dauerhaft und konfliktfrei gebunden werden; für
 verlorene Eröffnungsereignisse ist der vertrauenswürdige Wiederherstellungsweg
-noch festzulegen.
+ein neuer, von der Auftraggeber-App erneut validierter Issue-Auftrag. Der
+aktuelle Body des alten Issues darf dafür nicht als Original dienen.
+`scanner.recovery` kann einen authentifizierten aktuellen Issue gegen einen
+bereits vorhandenen, unabhängig vertrauenswürdigen Snapshot und die aktuelle
+Allowlist prüfen; ohne Snapshot liefert es `MissingOpeningSnapshot`, ohne den
+aktuellen Body zu verwenden. Ein fehlender Snapshot allein beweist noch keinen
+Ereignisverlust: Das Ereignis kann noch verarbeitet werden. Erneute Erstellung
+und Deduplizierung benötigen deshalb eine zuverlässige Abstimmung mit dem
+dauerhaften Zustand. Der Helfer ruft keine GitHub-API auf, erstellt kein Issue
+und startet keine Wiederaufnahme.
 
 ## Lizenz
 

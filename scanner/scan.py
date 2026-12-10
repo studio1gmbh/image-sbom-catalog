@@ -15,6 +15,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
+CYCLONEDX_VERSION = "1.7"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 REPOSITORY = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+\Z")
 NAMESPACE = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*\Z")
@@ -94,6 +95,8 @@ def validate_outputs(syft, bom, registry, repository, digest, platform):
         source = syft["source"]
         metadata = source["metadata"]
         component = bom["metadata"]["component"]
+        if bom.get("specVersion") != CYCLONEDX_VERSION:
+            raise ScanError("Expected CycloneDX 1.7")
         if (source["type"] != "image" or source["name"] != registry + "/" + repository
                 or source["version"] != digest or metadata["manifestDigest"] != digest
                 or metadata["mediaType"] not in MANIFEST_TYPES
@@ -123,7 +126,7 @@ def run_scan(registry, repository, digest, platform, allowlist, output, syft="sy
         subprocess.run(
             [syft, "scan", "registry:" + registry + "/" + repository + "@" + digest,
              "--platform", platform, "-o", "syft-json=" + str(syft_json),
-             "-o", "cyclonedx-json=" + str(cdx_json), "--quiet"],
+             "-o", "cyclonedx-json@" + CYCLONEDX_VERSION + "=" + str(cdx_json), "--quiet"],
             check=True, env=env, cwd=directory,
         )
         with syft_json.open(encoding="utf-8") as file:
@@ -139,12 +142,9 @@ def run_scan(registry, repository, digest, platform, allowlist, output, syft="sy
             raise ScanError("Invalid or conflicting SBOM platform property")
         properties.append({"name": "image-sbom-catalog:platform", "value": platform})
         cdx_json.write_text(json.dumps(bom, ensure_ascii=False) + "\n", encoding="utf-8")
-        version = bom.get("specVersion")
-        if version not in ("1.4", "1.5", "1.6", "1.7"):
-            raise ScanError("Unsupported CycloneDX version")
         subprocess.run(
             [cyclonedx, "validate", "--input-file", str(cdx_json), "--input-format", "json",
-             "--input-version", "v" + version.replace(".", "_"), "--fail-on-errors"],
+             "--input-version", "v" + CYCLONEDX_VERSION.replace(".", "_"), "--fail-on-errors"],
             check=True, env=env, cwd=directory,
         )
         # Stage atomically on the output filesystem, only after all checks succeeded.

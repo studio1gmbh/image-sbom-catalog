@@ -10,7 +10,7 @@ import zipfile
 import zlib
 
 from scanner.artifact import verify_archive_digest
-from scanner.scan import ScanError, no_duplicate_keys, validate_outputs, validate_request
+from scanner.scan import CYCLONEDX_VERSION, ScanError, no_duplicate_keys, validate_outputs, validate_request
 
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
@@ -51,9 +51,6 @@ def validate_bundle(file, archive_digest, registry, repository, digest, platform
                      if isinstance(item, dict) and item.get("name") == "image-sbom-catalog:platform"]
         if len(platforms) != 1 or platforms[0].get("value") != platform:
             raise ScanError("SBOM platform property does not match request")
-        version = bom.get("specVersion")
-        if version not in ("1.4", "1.5", "1.6", "1.7"):
-            raise ScanError("Unsupported CycloneDX version")
     except (zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError,
             UnicodeError, ValueError, RecursionError, KeyError, TypeError) as exc:
         raise ScanError("Invalid scan bundle") from exc
@@ -62,7 +59,7 @@ def validate_bundle(file, archive_digest, registry, repository, digest, platform
         path.write_bytes(documents["bom.cdx.json"])
         subprocess.run(
             [cyclonedx, "validate", "--input-file", str(path), "--input-format", "json",
-             "--input-version", "v" + version.replace(".", "_"), "--fail-on-errors"],
+             "--input-version", "v" + CYCLONEDX_VERSION.replace(".", "_"), "--fail-on-errors"],
             check=True, env={"HOME": directory, "PATH": os.environ.get("PATH", os.defpath)}, cwd=directory,
         )
     return documents["bom.cdx.json"]

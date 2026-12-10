@@ -15,7 +15,7 @@ inputs:
     required: true
 outputs:
   sbom-path:
-    description: Local staged CycloneDX JSON path, not a published catalog entry
+    description: Local staged CycloneDX 1.7 JSON path, not a published catalog entry
     value: ${{ steps.scan.outputs.sbom-path }}
 runs:
   using: composite

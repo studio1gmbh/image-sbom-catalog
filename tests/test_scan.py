@@ -106,11 +106,13 @@ class ScanTests(unittest.TestCase):
                     for arg in command:
                         if arg.startswith("syft-json="):
                             Path(arg.split("=", 1)[1]).write_text(json.dumps(syft))
-                        if arg.startswith("cyclonedx-json="):
+                        if arg.startswith("cyclonedx-json@1.7="):
                             Path(arg.split("=", 1)[1]).write_text(json.dumps(bom))
                     self.assertEqual(command[2], "registry:docker.io/library/redis@" + digest)
+                    self.assertTrue(any(arg.startswith("cyclonedx-json@1.7=") for arg in command))
                     self.assertNotIn("DOCKER_CONFIG", kwargs["env"])
                 else:
+                    self.assertEqual(command[command.index("--input-version") + 1], "v1_7")
                     raise subprocess.CalledProcessError(1, command)
 
             with mock.patch("scanner.scan.subprocess.run", side_effect=invoke):
@@ -124,6 +126,8 @@ class ScanTests(unittest.TestCase):
                         invoke(command, **kwargs)
                     except subprocess.CalledProcessError:
                         self.fail("unexpected syft failure")
+                else:
+                    self.assertEqual(command[command.index("--input-version") + 1], "v1_7")
 
             with mock.patch("scanner.scan.subprocess.run", side_effect=succeed):
                 run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST, output)
@@ -131,6 +135,31 @@ class ScanTests(unittest.TestCase):
             self.assertEqual(result["metadata"]["component"]["properties"],
                              [{"name": "image-sbom-catalog:platform", "value": "linux/amd64"}])
             self.assertEqual(result["metadata"]["component"]["version"], digest)
+
+    def test_non_17_output_is_never_staged(self):
+        syft, bom, digest = outputs()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "staged.json"
+            output.write_text("unchanged")
+            for version in (None, "1.6", "1.8"):
+                altered = dict(bom)
+                if version is None:
+                    altered.pop("specVersion")
+                else:
+                    altered["specVersion"] = version
+
+                def scan(command, **kwargs):
+                    for arg in command:
+                        if arg.startswith("syft-json="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(syft))
+                        if arg.startswith("cyclonedx-json@1.7="):
+                            Path(arg.split("=", 1)[1]).write_text(json.dumps(altered))
+
+                with self.subTest(version=version), mock.patch("scanner.scan.subprocess.run", side_effect=scan) as run:
+                    with self.assertRaises(ScanError):
+                        run_scan("docker.io", "library/redis", digest, "linux/amd64", ALLOWLIST, output)
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(output.read_text(), "unchanged")
 
     def test_retry_backoff_and_terminal_failure(self):
         digest = "sha256:" + "a" * 64

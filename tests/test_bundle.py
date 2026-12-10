@@ -58,6 +58,20 @@ class BundleTests(unittest.TestCase):
         command = validator.call_args.args[0]
         self.assertEqual(command[0:2], ["trusted-validator", "validate"])
         self.assertIn("--fail-on-errors", command)
+        self.assertEqual(command[command.index("--input-version") + 1], "v1_7")
+
+    def test_rejects_non_17_bundles_before_schema_validation(self):
+        source, bom, digest = documents()
+        for version in (None, "1.6", "1.8"):
+            altered = copy.deepcopy(bom)
+            if version is None:
+                del altered["specVersion"]
+            else:
+                altered["specVersion"] = version
+            with self.subTest(version=version), mock.patch("scanner.bundle.subprocess.run") as validator:
+                with self.assertRaises(ScanError):
+                    validate_bundle(*args(source, altered, digest))
+                validator.assert_not_called()
 
     def test_rejects_modified_archive_identity_and_platform(self):
         source, bom, digest = documents()
