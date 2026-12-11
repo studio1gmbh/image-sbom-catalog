@@ -42,7 +42,9 @@ in Kleinbuchstaben sein; Tags und Index-Digests sind keine Scan-Eingabe. Es
 werden ausschließlich `docker.io`, kanonische Repository-Namen mit Namespace
 sowie `linux/amd64` und `linux/arm64` akzeptiert. `config/image-allowlist.json`
 enthält die expliziten Freigaben; Namespace-Freigaben gelten nur für den jeweils
-exakten Namespace. Die Datei ist vertrauenswürdige Konfiguration und darf nicht
+exakten Namespace. `docker.io/portainer/portainer-ce` ist als einzelnes
+Repository freigegeben; dadurch werden andere Portainer-Repositories nicht
+freigegeben. Die Datei ist vertrauenswürdige Konfiguration und darf nicht
 durch Auftraggeber geändert werden können.
 
 Für OCI-Deskriptoren und Image-Configs werden fehlende bzw. leere Varianten
