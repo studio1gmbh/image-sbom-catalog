@@ -37,7 +37,9 @@ from scanner.scan import MAX_SBOM_BYTES, ScanError, no_duplicate_keys
 
 REF = "refs/heads/catalog-data"
 STATE_PATH = "state/state.json"
+CLOSURE_PATH = "state/issue-closures.json"
 MAX_STATE = 4 * 1024 * 1024
+MAX_CLOSURES = 4 * 1024 * 1024
 MAX_SBOM = MAX_SBOM_BYTES
 MAX_TREE_ENTRIES = 100000
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -115,6 +117,19 @@ def _decode_state(raw):
         return value
     except (ValueError, TypeError, RecursionError, UnicodeError, ScanError) as exc:
         raise StoreError("Invalid stored state") from exc
+
+
+def _validate_closure_intents(intents, stored_state):
+    if type(intents) is not dict or type(stored_state) is not dict:
+        raise StoreError("Invalid issue closure ledger")
+    for ref, intent in intents.items():
+        if (type(ref) is not str or ref not in stored_state["issues"]
+                or type(intent) is not dict or set(intent) != {"commit", "run"}
+                or type(intent["run"]) is not int or intent["run"] <= 0
+                or len(str(intent["run"])) > 20):
+            raise StoreError("Invalid issue closure intent")
+        _sha(intent["commit"])
+    return intents
 
 
 def _sbom_path(identity, allowlist):
@@ -246,8 +261,26 @@ class GitStore:
         except APIError as exc:
             raise StoreError("Unable to read data branch") from exc
 
+    def read_closure_intents(self, commit, stored_state):
+        """Read the optional closure ledger from the same immutable commit."""
+        try:
+            root = self._root(commit)
+            sha = self._entry(root, CLOSURE_PATH)
+            if sha is None:
+                return {}
+            raw = self._read_blob(sha, MAX_CLOSURES)
+            value = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys,
+                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Invalid constant")))
+            if (type(value) is not dict or set(value) != {"version", "issues"}
+                    or type(value["version"]) is not int or value["version"] != 1
+                    or type(value["issues"]) is not dict):
+                raise StoreError("Invalid issue closure ledger")
+            return _validate_closure_intents(value["issues"], stored_state)
+        except (APIError, ScanError, UnicodeError, ValueError, TypeError, RecursionError) as exc:
+            raise StoreError("Unable to read issue closure ledger") from exc
+
     def write(self, expected_commit, new_state, *, sbom_identity=None, sbom=None,
-              allowlist=None, initialize=False):
+              allowlist=None, initialize=False, closure_intents=None):
         """Commit trusted state and optional opaque SBOM together, or raise Conflict.
 
         On uncertain transport failure reread the branch to determine the outcome;
@@ -277,6 +310,19 @@ class GitStore:
                 additions.append({"path": consumer.FORMAT_PATH,
                                   "contents": base64.b64encode(consumer.FORMAT_CONTENT).decode("ascii")})
             previous = base.state["scans"] if base.state else {}
+            if closure_intents is not None:
+                if base.state is None:
+                    raise StoreError("Closure ledger requires initialized state")
+                _validate_closure_intents(closure_intents, new_state)
+                previous_intents = self.read_closure_intents(expected_commit, base.state)
+                if any(closure_intents.get(ref) != intent for ref, intent in previous_intents.items()):
+                    raise StoreError("Issue closure intents are immutable")
+                encoded = (json.dumps({"version": 1, "issues": closure_intents}, sort_keys=True,
+                                      ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+                           + "\n").encode("ascii")
+                if len(encoded) > MAX_CLOSURES:
+                    raise StoreError("Issue closure ledger too large")
+                additions.append({"path": CLOSURE_PATH, "contents": base64.b64encode(encoded).decode("ascii")})
             if previous.keys() - new_state["scans"].keys():
                 raise StoreError("Removing scans requires an explicit migration")
             matched_sbom = False

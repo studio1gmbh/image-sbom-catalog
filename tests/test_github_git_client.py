@@ -121,6 +121,18 @@ class GitHubGitClientTests(unittest.TestCase):
             self.assertEqual(request.get_header("Accept-encoding"), "identity")
             self.assertTrue(request.full_url.startswith("https://api.github.com/"))
 
+    def test_closure_ledger_through_git_api_and_legacy_state_write(self):
+        initial, _ = self.initialize()
+        intent = {"1": {"commit": initial.commit, "run": 20}}
+        reserved = self.store.write(initial.commit, initial.state, closure_intents=intent)
+        self.assertEqual(self.store.read_closure_intents(reserved.commit, reserved.state), intent)
+        legacy = self.store.write(reserved.commit, reserved.state)
+        self.assertEqual(self.store.read_closure_intents(legacy.commit, legacy.state), intent)
+        payload = json.loads([request for request, _ in self.http.requests
+                              if request.method == "POST"][-2].data)["variables"]["input"]
+        self.assertEqual({item["path"] for item in payload["fileChanges"]["additions"]},
+                         {git_store.STATE_PATH, git_store.CLOSURE_PATH})
+
     def test_stale_graphql_and_partial_errors_are_unknown_not_conflicts(self):
         initial, scan = self.initialize()
         first, _ = state.claim(initial.state, "scans", scan, 10, 30, "first")

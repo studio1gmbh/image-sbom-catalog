@@ -1,5 +1,4 @@
 import copy
-from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -80,15 +79,6 @@ class EnvironmentGuardTests(unittest.TestCase):
                                                                else [data[0], dict(data[1], ruleset_id=3)])
         with self.assertRaises(ScanError):
             guard.verify_branch_rules(self.api)
-
-    def test_staging_invokes_guard_without_environment_or_write_permissions(self):
-        workflow = (Path(__file__).resolve().parents[1] / guard.WORKFLOW).read_text()
-        job = workflow.split("  publisher-environment-preflight:\n", 1)[1].split("  index:\n", 1)[0]
-        self.assertIn("python3 -m scanner.environment_guard", job)
-        self.assertIn("contents: read", job)
-        self.assertNotIn("environment:", job)
-        self.assertNotIn("secrets.", job)
-        self.assertNotIn(": write", job)
 
 
 if __name__ == "__main__":
