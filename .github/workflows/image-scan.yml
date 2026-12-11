@@ -8,14 +8,15 @@ on:
   workflow_dispatch:
     inputs:
       kind:
-        description: Type of the terminally failed task
+        description: Drain one eligible task, or select a terminally failed task type
         type: choice
-        options: [scans, indexes]
+        options: [drain, scans, indexes]
+        default: drain
         required: true
       key:
-        description: Full task key from the durable state
+        description: Full durable task key (only for scans or indexes restart)
         type: string
-        required: true
+        required: false
       confirm:
         description: Restart this failed task
         type: boolean

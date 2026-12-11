@@ -24,7 +24,7 @@ _KEY = re.compile(r"[0-9a-f]{64}\Z")
 def _context(env):
     environment_guard.verify_context(env, workflow=WORKFLOW)
     if env.get("GITHUB_EVENT_NAME") not in ("issues", "schedule", "workflow_dispatch"):
-        raise ScanError("Expected an issue opening, scheduled recovery or manual restart")
+        raise ScanError("Expected an issue opening, scheduled recovery or manual dispatch")
 
 
 def issue_outputs(event, bot_id, allowlist):
@@ -59,13 +59,17 @@ def restart_outputs(event, actor_id):
     if (type(actor_id) is not int or actor_id <= 0 or type(event) is not dict
             or type(event.get("sender")) is not dict or event["sender"].get("type") != "User"
             or type(event["sender"].get("id")) is not int or event["sender"]["id"] != actor_id):
-        raise ScanError("Manual restart requires the authenticated human dispatch sender")
+        raise ScanError("Manual dispatch requires the authenticated human dispatch sender")
     inputs = event.get("inputs")
-    if (type(inputs) is not dict or set(inputs) != {"kind", "key", "confirm"}
-            or inputs["kind"] not in ("scans", "indexes") or inputs["confirm"] != "true"
-            or not isinstance(inputs["key"], str) or not _KEY.fullmatch(inputs["key"])):
+    if type(inputs) is not dict or not set(inputs) <= {"kind", "key", "confirm"}:
+        raise ScanError("Invalid manual dispatch inputs")
+    kind, key, confirm = inputs.get("kind"), inputs.get("key", ""), inputs.get("confirm", "false")
+    if kind == "drain" and key == "" and confirm == "false":
+        return {"kind": "drain", "key": ""}
+    if (kind not in ("scans", "indexes") or confirm != "true"
+            or not isinstance(key, str) or not _KEY.fullmatch(key)):
         raise ScanError("Manual restart requires confirmation and an exact failed task identity")
-    return {"kind": inputs["kind"], "key": inputs["key"]}
+    return {"kind": kind, "key": key}
 
 
 def token_from_outputs(env):
@@ -137,13 +141,14 @@ def run_dispatch(env, api, store, allowlist):
         intake.persist_opening(store, event, bot_id, allowlist, api.server_time())
     elif env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
         if env.get("RESTART_RESULT") != "success":
-            raise ScanError("No verified restart request")
+            raise ScanError("No verified manual dispatch request")
         kind, key = env.get("RESTART_KIND"), env.get("RESTART_KEY")
-        if kind not in ("scans", "indexes") or not isinstance(key, str) or not _KEY.fullmatch(key):
-            raise ScanError("Invalid verified restart output")
-        run_id = number(env.get("GITHUB_RUN_ID"))
-        _restart_task(store, api, run_id, kind, key, allowlist)
-        preferred = (kind, key)
+        if kind in ("scans", "indexes") and isinstance(key, str) and _KEY.fullmatch(key):
+            run_id = number(env.get("GITHUB_RUN_ID"))
+            _restart_task(store, api, run_id, kind, key, allowlist)
+            preferred = (kind, key)
+        elif kind != "drain" or key != "":
+            raise ScanError("Invalid verified manual dispatch output")
     claim = dispatch.claim_next(store, api, number(env.get("GITHUB_RUN_ID")), allowlist, preferred=preferred)
     if claim is None:
         return {"ready": "false"}
