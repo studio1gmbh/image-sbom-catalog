@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:3a25df7364793dcfd52ef29aeb43fb9ba41a4d00f7f78fda1d911175cc5454f0","platform":"linux/arm64","registry":"docker.io","repository":"portainer/portainer-ce"},"status":"running","version":1}
+{"identity":{"manifest-digest":"sha256:3a25df7364793dcfd52ef29aeb43fb9ba41a4d00f7f78fda1d911175cc5454f0","platform":"linux/arm64","registry":"docker.io","repository":"portainer/portainer-ce"},"status":"pending","version":1}
