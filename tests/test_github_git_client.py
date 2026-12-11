@@ -158,9 +158,9 @@ class GitHubGitClientTests(unittest.TestCase):
                  "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
                            "body": json.dumps(IDENTITY)}}
         self.http.timeout_after_commit = True
-        with self.assertRaises(git_store.StoreError):
-            intake.persist_opening(self.store, event, 5, ALLOW, 10)
-        self.assertIn("1", self.store.read().state["issues"])
+        persisted = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertEqual(persisted.commit, self.store.read().commit)
+        self.assertIn("1", persisted.state["issues"])
         count = self.http.git.calls
         replay = intake.persist_opening(self.store, event, 5, ALLOW, 11)
         self.assertIn("1", replay.state["issues"])

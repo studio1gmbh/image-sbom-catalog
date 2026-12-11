@@ -52,6 +52,14 @@ class StagingHandoffTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), self.data)
         self.api.json.assert_called_once_with("/actions/artifacts/10")
 
+    def test_capture_returns_verified_bytes_not_a_reopened_file(self):
+        path = self.transfer()
+        captured = staging_handoff.read_verified_sbom(self.env, self.api, self.root)
+        path.write_bytes(b"x" * len(self.data))
+        self.assertEqual(captured, self.data)
+        with self.assertRaisesRegex(ScanError, "digest mismatch"):
+            staging_handoff.read_verified_sbom(self.env, self.api, self.root)
+
     def test_corrupt_missing_and_wrong_metadata_fail(self):
         path = self.transfer()
         for field, value in (("VALIDATOR_RESULT", "failure"), ("VALIDATOR_RESULT", "skipped"),
@@ -111,7 +119,7 @@ class LargeGitTransportTests(unittest.TestCase):
             staging_handoff.prepare(data, path)
             api = mock.Mock()
             api.json.return_value = metadata(data)
-            received = staging_handoff.receive(context(data), api, directory).read_bytes()
+            received = staging_handoff.read_verified_sbom(context(data), api, directory)
             from test_git_store import planned
             http = FakeHTTP()
             client = github_git_client.GitHubGitClient(OWNER_REPO, TOKEN, opener=http)

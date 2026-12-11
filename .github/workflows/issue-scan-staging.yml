@@ -152,6 +152,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m scanner.staging_handoff receive
 
+  publisher-environment-preflight:
+    needs: request
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check publisher environment policy without secrets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: python3 -m scanner.environment_guard
+
   index:
     needs: request
     if: ${{ needs.request.outputs.index_digest != '' }}
@@ -193,7 +210,7 @@ jobs:
 
   not-published:
     if: ${{ always() }}
-    needs: [request, primary, verify-primary, handoff-validate, handoff-receive, index, supplemental-arm64]
+    needs: [request, primary, verify-primary, handoff-validate, handoff-receive, publisher-environment-preflight, index, supplemental-arm64]
     runs-on: ubuntu-24.04
     steps:
       - run: |

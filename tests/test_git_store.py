@@ -177,22 +177,74 @@ class GitStoreTests(unittest.TestCase):
         self.assertEqual(persisted.state["issues"]["1"], persisted.state["issues"]["2"])
         self.assertEqual(len(persisted.state["scans"]), 1)
 
-    def test_opening_cas_conflict_does_not_acknowledge_unpersisted_event(self):
+    def test_opening_replans_after_cas_conflict(self):
         snapshot = self.store.read(allow_missing=True)
         self.store.write(snapshot.commit, state.new_state(), initialize=True)
         event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
                  "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
                            "body": json.dumps(IDENTITY)}}
         real_write = self.store.write
+        races = []
         def race(commit, updated, **kwargs):
-            real_write(commit, state.new_state())
+            if not races:
+                races.append(True)
+                real_write(commit, state.new_state())
             return real_write(commit, updated, **kwargs)
         with mock.patch.object(self.store, "write", side_effect=race):
-            with self.assertRaises(git_store.Conflict):
-                intake.persist_opening(self.store, event, 5, ALLOW, 10)
-        self.assertEqual(self.store.read().state["issues"], {})
-        persisted = intake.persist_opening(self.store, event, 5, ALLOW, 11)
+            persisted = intake.persist_opening(self.store, event, 5, ALLOW, 10)
         self.assertIn("1", persisted.state["issues"])
+
+    def test_opening_conflicts_are_bounded_and_never_acknowledge_missing_issue(self):
+        snapshot = self.store.read(allow_missing=True)
+        self.store.write(snapshot.commit, state.new_state(), initialize=True)
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        with mock.patch.object(self.store, "write", side_effect=git_store.Conflict("race")) as write:
+            with self.assertRaises(git_store.Conflict):
+                intake.persist_opening(self.store, event, 5, ALLOW, 10, max_conflicts=2)
+            self.assertEqual(write.call_count, 3)
+        self.assertEqual(self.store.read().state["issues"], {})
+
+    def test_opening_unknown_outcome_acknowledged_only_after_readback(self):
+        snapshot = self.store.read(allow_missing=True)
+        self.store.write(snapshot.commit, state.new_state(), initialize=True)
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        self.server.fail = "timeout"
+        result = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertEqual(result.commit, self.store.read().commit)
+        self.assertIn("1", result.state["issues"])
+        self.assertEqual(self.server.calls, 2)
+        event["issue"]["number"] = 2
+        self.server.fail = "reject"
+        before = self.server.calls
+        with self.assertRaises(git_store.StoreError):
+            intake.persist_opening(self.store, event, 5, ALLOW, 11)
+        self.assertEqual(self.server.calls, before + 1)
+        self.assertNotIn("2", self.store.read().state["issues"])
+
+    def test_opening_unknown_outcome_cannot_accept_changed_issue_or_unreadable_state(self):
+        snapshot = self.store.read(allow_missing=True)
+        snapshot = self.store.write(snapshot.commit, state.new_state(), initialize=True)
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        real_read = self.store.read
+        with mock.patch.object(self.store, "read", side_effect=[real_read(), git_store.StoreError("offline")]), \
+                mock.patch.object(self.store, "write", side_effect=git_store.StoreError("unknown")) as write:
+            with self.assertRaises(git_store.StoreError):
+                intake.persist_opening(self.store, event, 5, ALLOW, 10)
+            self.assertEqual(write.call_count, 1)
+        other = copy.deepcopy(event)
+        other["issue"]["body"] = json.dumps(dict(IDENTITY, platform="linux/arm64"))
+        other_snapshot = intake.persist_opening(self.store, other, 5, ALLOW, 10)
+        with mock.patch.object(self.store, "read", side_effect=[snapshot, other_snapshot]), \
+                mock.patch.object(self.store, "write", side_effect=git_store.StoreError("unknown")) as write:
+            with self.assertRaises(git_store.StoreError):
+                intake.persist_opening(self.store, event, 5, ALLOW, 10)
+            self.assertEqual(write.call_count, 1)
 
     def test_rewind_is_rejected_by_exact_expected_head(self):
         first = self.initialize()

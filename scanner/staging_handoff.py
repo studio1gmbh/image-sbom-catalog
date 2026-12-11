@@ -55,8 +55,7 @@ def check_context(env):
     return run_id, repo_id, artifact_id, int(size), digest, sha
 
 
-def receive(env, api, directory):
-    """Verify one downloaded raw file against direct job outputs and GitHub metadata."""
+def _receive(env, api, directory, *, capture):
     run_id, repo_id, artifact_id, size, digest, sha = check_context(env)
     artifact = api.json("/actions/artifacts/{}".format(artifact_id))
     expected = verify_artifact_metadata(artifact, artifact_id, run_id, repo_id, sha)
@@ -76,6 +75,7 @@ def receive(env, api, directory):
             raise ScanError("Invalid downloaded SBOM size or file type")
         hasher = hashlib.sha256()
         read = 0
+        data = bytearray() if capture else None
         while True:
             chunk = file.read(min(1024 * 1024, size - read + 1))
             if not chunk:
@@ -84,9 +84,25 @@ def receive(env, api, directory):
             if read > size:
                 raise ScanError("Downloaded SBOM exceeds expected size")
             hasher.update(chunk)
+            if data is not None:
+                data.extend(chunk)
         if read != size or not hmac.compare_digest(hasher.hexdigest(), digest):
             raise ScanError("Downloaded SBOM digest mismatch")
-    return path
+    return bytes(data) if data is not None else path
+
+
+def receive(env, api, directory):
+    """Verify one downloaded raw file against direct job outputs and GitHub metadata."""
+    return _receive(env, api, directory, capture=False)
+
+
+def read_verified_sbom(env, api, directory):
+    """Capture exactly the verified bytes without reopening the downloaded file.
+
+    This verifies transport integrity only. Its caller must separately establish
+    trusted validation, workflow authorization and a durable publication fence.
+    """
+    return _receive(env, api, directory, capture=True)
 
 
 def main():

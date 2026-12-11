@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from unittest import mock
 from urllib.error import HTTPError
 import zipfile
@@ -78,6 +79,33 @@ class WorkflowTests(unittest.TestCase):
                 result = subprocess.run(command, env=dict(env, **overrides), capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(output.exists())
+
+    def test_authenticated_server_clock_rejects_missing_ambiguous_or_cached_time(self):
+        api = GitHub("owner/repo", "read-only-token")
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.getcode.return_value = 200
+        response.headers = Message()
+        response.headers.add_header("Date", "Thu, 01 Jan 1970 00:01:40 GMT")
+        api.opener = mock.Mock()
+        api.opener.open.return_value = response
+        self.assertEqual(api.server_time(), 100)
+        request = api.opener.open.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer read-only-token")
+        self.assertEqual(request.get_header("Cache-control"), "no-cache, no-store")
+        response.headers.add_header("Date", "Thu, 01 Jan 1970 00:01:41 GMT")
+        with self.assertRaises(ScanError):
+            api.server_time()
+        response.headers = Message()
+        with self.assertRaises(ScanError):
+            api.server_time()
+        response.headers.add_header("Date", "not-a-date")
+        with self.assertRaises(ScanError):
+            api.server_time()
+        response.headers.replace_header("Date", "Thu, 01 Jan 1970 00:01:40 GMT")
+        response.headers.add_header("Age", "5")
+        with self.assertRaises(ScanError):
+            api.server_time()
 
 
 class StagingBindingTests(unittest.TestCase):

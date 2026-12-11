@@ -1,11 +1,15 @@
 import copy
 import json
 import unittest
+from unittest import mock
 
+from scanner import git_store
 from scanner.plan import plan_requests
-from scanner.recovery import MissingOpeningSnapshot, validate_recovery_issue
+from scanner.recovery import (MissingOpeningSnapshot, recover_expired_claims, recover_with_github_clock,
+                              validate_recovery_issue)
 from scanner.scan import ScanError
 from scanner.state import add_plan, new_state
+from test_git_store import FakeGitHub
 
 
 ALLOWLIST = {"docker_hub_namespaces": [], "docker_hub_repositories": ["library/redis"]}
@@ -71,6 +75,89 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotIsInstance(exc, MissingOpeningSnapshot)
             else:
                 self.fail("Invalid or changed issue unexpectedly accepted")
+
+
+class PersistentRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.server = FakeGitHub()
+        self.store = git_store.GitStore(self.server)
+        planned = plan_requests([json.dumps(REQUEST)], ALLOWLIST)
+        self.key = next(iter(planned["scans"]))
+        request = next(iter(planned["requests"]))
+        initial = add_plan(new_state(), planned, 10, {"123": request})
+        base = self.store.read(allow_missing=True)
+        initial = self.store.write(base.commit, initial, initialize=True)
+        self.claimed, self.token = self.store.claim(initial.commit, "scans", self.key, 10, 20,
+                                                    "first", github_run_id=20)
+
+    def test_only_expired_claims_are_revoked_and_delayed_retry_is_persisted(self):
+        calls = self.server.calls
+        report = recover_expired_claims(self.store, 29)
+        self.assertEqual((report.recovered, report.superseded), (0, 0))
+        self.assertEqual(self.server.calls, calls)
+        report = recover_expired_claims(self.store, 30)
+        task = report.snapshot.state["scans"][self.key]
+        self.assertEqual((report.recovered, report.superseded), (1, 0))
+        self.assertEqual((task["status"], task["available_at"]), ("pending", 90))
+        self.assertEqual(task["run_binding"], {"active": None, "used": [20]})
+        self.assertEqual(recover_expired_claims(self.store, 100).recovered, 0)
+        with self.assertRaises(git_store.StoreError):
+            self.store.claim(report.snapshot.commit, "scans", self.key, 90, 20, "replay",
+                             github_run_id=20)
+        retry, token = self.store.claim(report.snapshot.commit, "scans", self.key, 90, 20, "second",
+                                        github_run_id=21)
+        report = recover_expired_claims(self.store, 110)
+        task = report.snapshot.state["scans"][self.key]
+        self.assertEqual((task["status"], task["available_at"]), ("pending", 230))
+        with self.assertRaises(git_store.StoreError):
+            self.store.commit_scan_unchecked(report.snapshot.commit, token, 111, b"stale", ALLOWLIST)
+
+    def test_conflict_never_recovers_a_newer_even_if_now_expired_claim(self):
+        real_recover = self.store.recover
+        def race(commit, kind, key, now):
+            recovered = real_recover(commit, kind, key, 30)
+            self.store.claim(recovered.commit, kind, key, 90, 5, "new", github_run_id=21)
+            raise git_store.Conflict("lost race")
+        with mock.patch.object(self.store, "recover", side_effect=race) as operation:
+            report = recover_expired_claims(self.store, 100)
+        self.assertEqual((report.recovered, report.superseded), (0, 1))
+        self.assertEqual(operation.call_count, 1)
+        self.assertEqual(report.snapshot.state["scans"][self.key]["claim_id"], "new")
+
+    def test_unknown_outcome_requires_reconciliation_no_blind_mutation(self):
+        self.server.fail = "timeout"
+        report = recover_expired_claims(self.store, 30)
+        self.assertEqual((report.recovered, report.superseded), (0, 1))
+        self.assertEqual(report.snapshot.state["scans"][self.key]["status"], "pending")
+        self.server.fail = None
+        retry, _ = self.store.claim(report.snapshot.commit, "scans", self.key, 90, 20, "second",
+                                    github_run_id=21)
+        self.server.fail = "reject"
+        before = self.server.calls
+        with self.assertRaises(git_store.StoreError):
+            recover_expired_claims(self.store, 110)
+        self.assertEqual(self.server.calls, before + 1)
+        self.assertEqual(self.store.read().commit, retry.commit)
+
+    def test_claim_conflicts_bounded_and_invalid_time_rejected(self):
+        with mock.patch.object(self.store, "recover", side_effect=git_store.Conflict("race")) as operation:
+            with self.assertRaises(git_store.Conflict):
+                recover_expired_claims(self.store, 30, max_conflicts=2)
+            self.assertEqual(operation.call_count, 3)
+        for value in (True, -1, "30"):
+            with self.assertRaises(ScanError):
+                recover_expired_claims(self.store, value)
+
+    def test_api_clock_failure_does_not_read_or_mutate_store(self):
+        api = mock.Mock()
+        api.server_time.side_effect = OSError("GitHub clock unavailable")
+        with mock.patch.object(self.store, "read") as read:
+            with self.assertRaises(OSError):
+                recover_with_github_clock(self.store, api)
+            read.assert_not_called()
+        api.server_time.side_effect = None
+        api.server_time.return_value = 30
+        self.assertEqual(recover_with_github_clock(self.store, api).recovered, 1)
 
 
 if __name__ == "__main__":

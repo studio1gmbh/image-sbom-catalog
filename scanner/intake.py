@@ -2,6 +2,7 @@
 
 import json
 
+from scanner.git_store import Conflict, StoreError
 from scanner.issue import parse_issue_event
 from scanner.plan import plan_requests
 from scanner.scan import ScanError
@@ -27,14 +28,35 @@ def accept_opening(state, event, bot_id, allowlist, now):
     return add_plan(state, plan, now, {str(number): request_id})
 
 
-def persist_opening(store, event, bot_id, allowlist, now):
+def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=3):
     """Record an opening against the observed data-branch head.
 
-    A conflict or uncertain write must be reconciled by the caller, which must
-    authenticate the delivery and preserve it until persistence is confirmed.
+    Retry known conflicts after rereading and revalidating. An uncertain write is
+    acknowledged only when a fresh read proves this exact issue/request binding
+    is durable. Otherwise raise; never retry an uncertain mutation blindly.
+    The caller must authenticate and preserve the original event until confirmed.
     """
-    snapshot = store.read()
-    updated = accept_opening(snapshot.state, event, bot_id, allowlist, now)
-    if updated == snapshot.state:
-        return snapshot
-    return store.write(snapshot.commit, updated)
+    if type(max_conflicts) is not int or not 0 <= max_conflicts <= 10:
+        raise ScanError("Invalid conflict retry limit")
+    for attempt in range(max_conflicts + 1):
+        snapshot = store.read()
+        updated = accept_opening(snapshot.state, event, bot_id, allowlist, now)
+        if updated == snapshot.state:
+            return snapshot
+        issue_ref = str(event["issue"]["number"])
+        request_id = updated["issues"][issue_ref]
+        try:
+            return store.write(snapshot.commit, updated)
+        except Conflict:
+            if attempt == max_conflicts:
+                raise
+        except StoreError as original:
+            try:
+                current = store.read()
+                reconciled = accept_opening(current.state, event, bot_id, allowlist, now)
+            except (StoreError, ScanError, ValueError, KeyError, TypeError) as exc:
+                raise StoreError("Opening outcome unknown; reconciliation failed") from exc
+            if (reconciled == current.state
+                    and current.state["issues"].get(issue_ref) == request_id):
+                return current
+            raise StoreError("Opening outcome unknown; binding not confirmed") from original

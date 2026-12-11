@@ -340,6 +340,46 @@ Daten-Repository würde das repositoryweite `contents: write` vom Scanner-Code
 trennen, weicht aber vom beschlossenen Daten-Branch ab und ist nicht beauftragt.
 Keiner dieser Ansätze ist hier aktiviert oder bereits betrieblich nachgewiesen.
 
+Für die weitere Umsetzung wurde **Ansatz 1** gewählt: unabhängige
+administrative Prüfung und laufende Überwachung als Vertrauensannahme. Der
+Publisher soll ausschließlich das Environment `catalog-publisher` auf
+`main` verwenden. Der Staging-Workflow prüft mit `scanner.environment_guard`
+in einem separaten Read-only-Job, ob das Environment existiert und genau eine
+explizite Branch-Policy `main` ohne Tag- oder weitere Muster enthält. Diese
+Prüfungen sind noch nicht in einen privilegierten Workflow eingebunden und ersetzen weder die unabhängige Prüfung der
+Repository-/Organisationsregeln und Bypässe noch den Schutz des App-Schlüssels.
+Insbesondere sind API-Prüfung, Secret-Freigabe und Push nicht atomar; eine
+nachträgliche oder parallele Regeländerung bleibt ein Betriebsrisiko. Bei
+fehlender Policy oder API-Fehler schlägt die Prüfung fehl. Ein nicht
+eingerichtetes Environment allein ist kein Schutz: GitHub kann beim ersten
+Workflow-Bezug ein Environment automatisch anlegen.
+
+Für die dauerhafte Issue-Annahme wiederholt `scanner.intake.persist_opening`
+eindeutig abgelehnte CAS-Konflikte begrenzt nach erneutem Lesen und
+Validieren. Bei unklarem Schreibausgang meldet es nur dann Erfolg, wenn die
+exakte Issue-/Auftragsbindung im erneut gelesenen Zustand dauerhaft vorliegt;
+anderenfalls bleibt der Fehler sichtbar und es erfolgt kein blinder Retry.
+Die Übergabe `scanner.staging_handoff.read_verified_sbom` liefert die im
+selben geöffneten Dateideskriptor gehashten Bytes, ohne die Datei für eine
+spätere Verarbeitung erneut zu öffnen. Beide Bausteine sind noch nicht als
+produktiver Intake-/Publisher-Workflow verdrahtet; die bestehende
+Publisher-Sperre bleibt unverändert.
+
+Für Recovery wurde ein GitHub-Actions-`schedule` mit mindestens fünf Minuten
+gewählt; GitHub kann Starts verzögern oder auslassen. Die 60/120 Sekunden
+bleiben daher früheste Retry-Zeitpunkte, keine Startgarantie.
+`scanner.recovery.recover_with_github_clock` liest die Zeit aus dem
+authentifizierten GitHub-HTTPS-`Date`-Header und widerruft ausschließlich
+beobachtete, abgelaufene Claims über den persistierten CAS. Konflikte werden
+begrenzt neu gelesen; ein zwischenzeitlich neuer Claim wird im selben Lauf
+nicht widerrufen. Bei unklarem Schreibausgang wird nur ein bereits
+verschwundener alter Fence als erledigt behandelt, niemals blind erneut
+geschrieben. Die Uhr dient der Fälligkeit, der CAS dem Fencing; GitHub-Uhr,
+geschützter Datenbranch und Verbot von Rewinds bleiben Vertrauensannahmen.
+Der Schedule-Dispatcher und das anschließende erneute Scannen fälliger
+Aufgaben sind **noch nicht verdrahtet**. Diese Helfer erzeugen keinen
+Workflow-Run und keinen produktiven Status.
+
 Für die vereinbarte Leseschnittstelle auf `catalog-data` erzeugt `scanner.catalog.sbom_path`
 den Pfad `sboms/<registry>/<repository>/sha256-<vollständiger-digest>/<os>/<arch>.cdx.json`.
 Der Helfer veröffentlicht nichts; das Statusschema bleibt offen.

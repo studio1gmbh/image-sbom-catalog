@@ -13,6 +13,8 @@ import os
 import re
 import subprocess
 import sys
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -57,6 +59,28 @@ class GitHub:
         if len(raw) > LIMIT:
             raise ScanError("Oversized GitHub API response")
         return json.loads(raw, object_pairs_hook=no_duplicate_keys)
+
+    def server_time(self):
+        """Read GitHub's HTTPS Date header for recovery scheduling, not fencing."""
+        request = self._api("")
+        request.add_header("Cache-Control", "no-cache, no-store")
+        request.add_header("Pragma", "no-cache")
+        with self.opener.open(request, timeout=30) as response:
+            if response.getcode() != 200 or response.headers.get("Age", "0") != "0":
+                raise ScanError("Untrusted or cached GitHub server time")
+            dates = response.headers.get_all("Date", [])
+            if len(dates) != 1:
+                raise ScanError("Missing or ambiguous GitHub server time")
+            try:
+                timestamp = parsedate_to_datetime(dates[0])
+                if timestamp.tzinfo is None or timestamp.utcoffset() != timezone.utc.utcoffset(timestamp):
+                    raise ValueError("Non-UTC date")
+                seconds = int(timestamp.timestamp())
+            except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+                raise ScanError("Invalid GitHub server time") from None
+            if seconds < 0:
+                raise ScanError("Invalid GitHub server time")
+            return seconds
 
     def archive(self, artifact_id):
         try:
