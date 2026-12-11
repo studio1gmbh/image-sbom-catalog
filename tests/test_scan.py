@@ -43,6 +43,17 @@ ALLOWLIST = {"docker_hub_namespaces": ["s1kom"], "docker_hub_repositories": ["li
 
 
 class ScanTests(unittest.TestCase):
+    def test_configured_allowlist_only_allows_portainer_ce(self):
+        with (Path(__file__).resolve().parents[1] / "config/image-allowlist.json").open(
+                encoding="utf-8") as file:
+            allowlist = json.load(file)
+        digest = "sha256:" + "a" * 64
+
+        validate_request("docker.io", "portainer/portainer-ce", digest, "linux/amd64", allowlist)
+        for repository in ("portainer/portainer-ee", "portainer/agent"):
+            with self.subTest(repository=repository), self.assertRaises(ScanError):
+                validate_request("docker.io", repository, digest, "linux/amd64", allowlist)
+
     def test_request_validation_and_allowlist_boundaries(self):
         digest = "sha256:" + "a" * 64
         validate_request("docker.io", "s1kom/test", digest, "linux/amd64", ALLOWLIST)

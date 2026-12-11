@@ -8,6 +8,7 @@
     "dunglas/mercure",
     "gotenberg/gotenberg",
     "opensearchproject/opensearch",
-    "cars10/elasticvue"
+    "cars10/elasticvue",
+    "portainer/portainer-ce"
   ]
 }

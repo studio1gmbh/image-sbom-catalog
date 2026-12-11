@@ -1,5 +1,6 @@
 import copy
 import json
+from pathlib import Path
 import unittest
 
 from scanner.intake import accept_opening
@@ -15,6 +16,22 @@ EVENT = {"action": "opened", "sender": {"type": "Bot", "id": 456},
 
 
 class IntakeTests(unittest.TestCase):
+    def test_configured_allowlist_accepts_only_portainer_ce(self):
+        with (Path(__file__).resolve().parents[1] / "config/image-allowlist.json").open(
+                encoding="utf-8") as file:
+            allowlist = json.load(file)
+        request = dict(REQUEST, repository="portainer/portainer-ce")
+        event = copy.deepcopy(EVENT)
+        event["issue"]["body"] = json.dumps(request)
+
+        accepted = accept_opening(new_state(), event, 456, allowlist, 100)
+        request_id = accepted["issues"]["123"]
+        self.assertEqual(accepted["requests"][request_id]["request"]["repository"], "portainer/portainer-ce")
+
+        event["issue"]["body"] = json.dumps(dict(request, repository="portainer/portainer-ee"))
+        with self.assertRaises(ScanError):
+            accept_opening(new_state(), event, 456, allowlist, 100)
+
     def test_duplicates_share_scan_and_issue_replay_is_idempotent(self):
         state = accept_opening(new_state(), EVENT, 456, ALLOWLIST, 100)
         replay = accept_opening(state, EVENT, 456, ALLOWLIST, 101)
