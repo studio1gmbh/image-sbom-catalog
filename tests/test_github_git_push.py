@@ -1,9 +1,14 @@
 import base64
+import os
+from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
-from scanner import git_store, github_git_push
+from scanner import consumer, git_store, github_git_push
+from test_git_store import IDENTITY, PATH
 
 
 EXPECTED = "a" * 40
@@ -76,6 +81,49 @@ class GitPushTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             github_git_push.GitHubGitPushClient("owner/repo", TOKEN, git_executable="git",
                                                git_exec_path="/trusted/git-core")
+
+
+class LocalGitPushTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_real_git_atomically_pushes_limit_sized_sbom_and_public_record(self):
+        executable = os.path.abspath(shutil.which("git"))
+        execute = subprocess.run
+        exec_path = execute([executable, "--exec-path"], check=True, stdout=subprocess.PIPE).stdout.decode().strip()
+        env = dict(os.environ, GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                   GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        with tempfile.TemporaryDirectory() as directory:
+            remote = str(Path(directory) / "remote.git")
+            execute([executable, "init", "--bare", "--quiet", remote], check=True, env=env)
+
+            def bare(*args, data=None):
+                return execute([executable, "--git-dir=" + remote, *args], input=data, env=env,
+                               check=True, stdout=subprocess.PIPE).stdout
+
+            tree = bare("mktree", data=b"").decode().strip()
+            parent = bare("commit-tree", tree, "-m", "initial").decode().strip()
+            bare("update-ref", git_store.REF, parent)
+            sbom = b"x" * git_store.MAX_SBOM
+            record_path, _ = consumer.paths(IDENTITY)
+            entries = [(git_store.STATE_PATH, b"state"), (consumer.FORMAT_PATH, consumer.FORMAT_CONTENT),
+                       (record_path, consumer.encode_record(IDENTITY, "succeeded", sbom)), (PATH, sbom)]
+            additions = [{"path": path, "contents": base64.b64encode(data).decode()} for path, data in entries]
+            client = github_git_push.GitHubGitPushClient(
+                "owner/repo", TOKEN, git_executable=executable, git_exec_path=exec_path)
+
+            def local_git(args, **kwargs):
+                args = [remote if value == "https://github.com/owner/repo.git" else value for value in args]
+                kwargs["env"] = dict(kwargs["env"], GIT_ALLOW_PROTOCOL="file")
+                return execute(args, **kwargs)
+
+            with mock.patch("scanner.github_git_push.subprocess.run", side_effect=local_git):
+                result = client.create_commit_on_branch(git_store.REF, parent, additions, "Update catalog data")
+                with self.assertRaises(git_store.APIError):
+                    client.create_commit_on_branch(git_store.REF, parent, additions, "Update catalog data")
+            commit = result["commit"]["oid"]
+            self.assertEqual(bare("rev-parse", git_store.REF).decode().strip(), commit)
+            self.assertEqual(bare("rev-parse", commit + "^").decode().strip(), parent)
+            for path, expected in entries:
+                self.assertEqual(bare("show", commit + ":" + path), expected)
 
 
 if __name__ == "__main__":

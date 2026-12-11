@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler
 
-from scanner import git_store, github_git_client, intake, state
+from scanner import consumer, git_store, github_git_client, intake, state
 from test_git_store import FakeGitHub, ALLOW, IDENTITY, PATH, planned
 
 
@@ -114,7 +114,7 @@ class GitHubGitClientTests(unittest.TestCase):
         payload = json.loads(mutations[-1].data)["variables"]["input"]
         self.assertEqual(payload["expectedHeadOid"], running_snapshot.commit)
         self.assertEqual({a["path"] for a in payload["fileChanges"]["additions"]},
-                         {git_store.STATE_PATH, PATH})
+                         {git_store.STATE_PATH, PATH, consumer.paths(IDENTITY)[0]})
         self.assertEqual(self.http.git.commits[done.commit]["parents"], [{"sha": running_snapshot.commit}])
         for request, timeout in self.http.requests:
             self.assertEqual(timeout, 7)
@@ -247,6 +247,12 @@ class GitHubGitClientTests(unittest.TestCase):
         for additions in ([], [good, good], [{"path": PATH, "contents": "eA=="}],
                           [good, {"path": "sboms/docker.io/../x/sha256-" + "a" * 64 +
                                   "/linux/amd64.cdx.json", "contents": "eA=="}],
+                          [good, {"path": "catalog/v1/records/docker.io/../x/~/sha256-" + "a" * 64 +
+                                  "/linux/amd64.json", "contents": "eA=="}],
+                          [good, {"path": consumer.paths(IDENTITY)[0],
+                                  "contents": base64.b64encode(b"x" * (consumer.MAX_RECORD + 1)).decode()}],
+                          [good, {"path": PATH, "contents": "eA=="},
+                           {"path": PATH.replace("/amd64.", "/arm64."), "contents": "eA=="}],
                           [good, {"path": PATH, "contents": ""}],
                           [good, {"path": PATH, "contents": "===="}],
                           [dict(good, mode="120000")]):

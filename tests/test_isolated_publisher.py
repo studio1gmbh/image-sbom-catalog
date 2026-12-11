@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scanner import environment_guard, git_store, isolated_publisher
+from scanner import consumer, environment_guard, git_store, isolated_publisher
 from scanner.scan import ScanError
 from test_git_store import ALLOW, FakeGitHub, IDENTITY, planned
 from test_staging_handoff import context, metadata, SHA
@@ -158,6 +158,18 @@ class IsolatedPublisherTests(unittest.TestCase):
             result = self.publish()
         self.assertEqual(len(result.sbom), git_store.MAX_SBOM)
         self.assertEqual(hashlib.sha256(result.sbom).hexdigest(), digest)
+        snapshot = self.store.read(identity=IDENTITY, allowlist=ALLOW)
+        root = self.server.commits[snapshot.commit]["tree"]["sha"]
+        record_sha = self.store._entry(root, consumer.paths(IDENTITY)[0])
+        record = consumer.parse_record(self.server.blobs[record_sha], IDENTITY)
+        consumer.verify_sbom(record, snapshot.sbom)
+
+    def test_existing_publication_cannot_be_replaced_with_bytes_of_another_digest(self):
+        published = self.publish()
+        with self.assertRaises(git_store.StoreError):
+            self.store.write(published.commit, published.state, sbom_identity=IDENTITY,
+                             sbom=b"different bytes", allowlist=ALLOW)
+        self.assertEqual(self.store.read(identity=IDENTITY, allowlist=ALLOW).sbom, self.data)
 
 
 if __name__ == "__main__":

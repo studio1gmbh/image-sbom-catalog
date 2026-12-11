@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest import mock
 
-from scanner import catalog, git_store, intake, plan, state
+from scanner import catalog, consumer, git_store, intake, plan, state
 
 
 ALLOW = {"docker_hub_namespaces": [], "docker_hub_repositories": ["library/redis"]}
@@ -131,6 +131,74 @@ class GitStoreTests(unittest.TestCase):
     def claim(self, snapshot, name="first", now=10, lease=20):
         current, token = state.claim(snapshot.state, "scans", self.scan, now, lease, name)
         return self.store.write(snapshot.commit, current), token
+
+    def public_record(self, commit):
+        root = self.server.commits[commit]["tree"]["sha"]
+        record_sha = self.store._entry(root, consumer.paths(IDENTITY)[0])
+        return consumer.parse_record(self.server.blobs[record_sha], IDENTITY)
+
+    def test_public_record_tracks_retries_restart_and_immutable_snapshots(self):
+        initial = self.initialize()
+        self.assertEqual(self.public_record(initial.commit)["status"], "pending")
+        for attempt, now in enumerate((10, 71, 192), 1):
+            claimed, token = self.store.claim(initial.commit, "scans", self.scan, now, 20, str(attempt))
+            self.assertEqual(self.public_record(claimed.commit)["status"], "running")
+            initial = self.store.fail(claimed.commit, token, now + 1)
+            self.assertEqual(self.public_record(initial.commit)["status"], "failed" if attempt == 3 else "pending")
+        restarted = self.store.restart(initial.commit, "scans", self.scan, 200)
+        self.assertEqual(self.public_record(initial.commit)["status"], "failed")
+        self.assertEqual(self.public_record(restarted.commit)["status"], "pending")
+
+    def test_record_and_sbom_are_atomic_at_one_commit_and_cannot_be_forged_by_a_stale_writer(self):
+        initial = self.initialize()
+        claimed, token = self.claim(initial)
+        result = self.store.commit_scan_unchecked(claimed.commit, token, 11, b"opaque SBOM", ALLOW)
+        self.assertEqual(self.public_record(claimed.commit)["status"], "running")
+        record = self.public_record(result.commit)
+        self.assertEqual(record["status"], "succeeded")
+        consumer.verify_sbom(record, self.store.read(identity=IDENTITY, allowlist=ALLOW).sbom)
+        with self.assertRaises(git_store.StoreError):
+            self.store.commit_scan_unchecked(claimed.commit, token, 12, b"other", ALLOW)
+        self.assertEqual(self.public_record(result.commit), record)
+
+    def test_missing_marker_or_record_and_inconsistent_sbom_fail_closed(self):
+        claimed, token = self.claim(self.initialize())
+        self.store.commit_scan_unchecked(claimed.commit, token, 11, b"sbom", ALLOW)
+        self.server.seed(consumer.paths(IDENTITY)[0], b'{"version":1}')
+        with self.assertRaises(git_store.StoreError):
+            self.store.read(identity=IDENTITY, allowlist=ALLOW)
+        self.server.seed(consumer.FORMAT_PATH, b'{"version":2}\n')
+        with self.assertRaises(git_store.StoreError):
+            self.store.read()
+
+    def test_existing_unversioned_state_or_preseeded_records_require_migration(self):
+        self.server.seed(git_store.STATE_PATH, json.dumps(self.initial).encode())
+        with self.assertRaises(git_store.StoreError):
+            self.store.read()
+        other = FakeGitHub()
+        other.seed(consumer.paths(IDENTITY)[0], b"old")
+        with self.assertRaises(git_store.StoreError):
+            git_store.GitStore(other).read(allow_missing=True)
+
+    def test_parallel_scan_updates_preserve_both_public_records(self):
+        second = dict(IDENTITY, platform="linux/arm64")
+        work = plan.plan_requests([json.dumps(IDENTITY), json.dumps(second)], ALLOW)
+        requests = list(work["requests"])
+        initial = state.add_plan(state.new_state(), work, 10, {"1": requests[0], "2": requests[1]})
+        base = self.store.read(allow_missing=True)
+        base = self.store.write(base.commit, initial, initialize=True)
+        first_id = plan.identity("scan", IDENTITY)
+        second_id = plan.identity("scan", second)
+        first, _ = state.claim(base.state, "scans", first_id, 10, 20, "first")
+        other, _ = state.claim(base.state, "scans", second_id, 10, 20, "other")
+        current = self.store.write(base.commit, first)
+        with self.assertRaises(git_store.Conflict):
+            self.store.write(base.commit, other)
+        current, _ = self.store.claim(current.commit, "scans", second_id, 10, 20, "other")
+        root = self.server.commits[current.commit]["tree"]["sha"]
+        for identity in (IDENTITY, second):
+            record_sha = self.store._entry(root, consumer.paths(identity)[0])
+            self.assertEqual(consumer.parse_record(self.server.blobs[record_sha], identity)["status"], "running")
 
     def test_explicit_initialization_and_missing_branch(self):
         with self.assertRaises(git_store.StoreError):

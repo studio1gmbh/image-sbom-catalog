@@ -32,7 +32,7 @@ import json
 import re
 from typing import Protocol
 
-from scanner import catalog, state
+from scanner import catalog, consumer, state
 from scanner.scan import MAX_SBOM_BYTES, ScanError, no_duplicate_keys
 
 REF = "refs/heads/catalog-data"
@@ -153,7 +153,7 @@ class GitStore:
             raise StoreError("Unexpected commit")
         return _sha(_field(obj, "tree", "sha"))
 
-    def _entry(self, root, path):
+    def _entry(self, root, path, *, directory=False):
         parts = path.split("/")
         current = root
         for index, part in enumerate(parts):
@@ -180,8 +180,9 @@ class GitStore:
             if index < len(parts) - 1:
                 if (_field(entry, "mode"), _field(entry, "type")) != ("040000", "tree"):
                     raise StoreError("Non-directory in target path")
-            elif (_field(entry, "mode"), _field(entry, "type")) != ("100644", "blob"):
-                raise StoreError("Target is not a regular non-executable file")
+            elif (_field(entry, "mode"), _field(entry, "type")) != (
+                    ("040000", "tree") if directory else ("100644", "blob")):
+                raise StoreError("Target has an unexpected file type")
         return current
 
     def _read_blob(self, sha, limit):
@@ -206,6 +207,12 @@ class GitStore:
         state_sha = self._entry(root, STATE_PATH)
         if state_sha is None and not allow_missing:
             raise StoreError("State missing; explicit initialization required")
+        format_sha = self._entry(root, consumer.FORMAT_PATH)
+        if state_sha is None:
+            if format_sha is not None or self._entry(root, "catalog/v1", directory=True) is not None:
+                raise StoreError("Existing catalog v1 data requires explicit migration")
+        elif format_sha is None or self._read_blob(format_sha, len(consumer.FORMAT_CONTENT)) != consumer.FORMAT_CONTENT:
+            raise StoreError("Missing or invalid catalog v1 format marker")
         current = None if state_sha is None else _decode_state(self._read_blob(state_sha, MAX_STATE))
         sbom = None
         if identity is not None:
@@ -213,6 +220,20 @@ class GitStore:
             sha = self._entry(root, path)
             if sha is not None:
                 sbom = self._read_blob(sha, MAX_SBOM)
+            tasks = [task for task in current["scans"].values() if task["identity"] == identity] if current else []
+            if tasks:
+                try:
+                    record_path, _ = consumer.paths(identity)
+                    record_sha = self._entry(root, record_path)
+                    if record_sha is None:
+                        raise StoreError("Public scan record missing")
+                    record = consumer.parse_record(self._read_blob(record_sha, consumer.MAX_RECORD), identity)
+                    if record["status"] != tasks[0]["status"]:
+                        raise StoreError("Public scan record differs from state")
+                    if record["status"] == "succeeded":
+                        consumer.verify_sbom(record, sbom)
+                except ScanError as exc:
+                    raise StoreError("Invalid public scan record or SBOM") from exc
         return Snapshot(commit, current, sbom)
 
     def read(self, *, allow_missing=False, identity=None, allowlist=None):
@@ -252,6 +273,37 @@ class GitStore:
                 self._entry(root, path)
             additions = [{"path": STATE_PATH,
                           "contents": base64.b64encode(raw_state).decode("ascii")}]
+            if initialize:
+                additions.append({"path": consumer.FORMAT_PATH,
+                                  "contents": base64.b64encode(consumer.FORMAT_CONTENT).decode("ascii")})
+            previous = base.state["scans"] if base.state else {}
+            if previous.keys() - new_state["scans"].keys():
+                raise StoreError("Removing scans requires an explicit migration")
+            matched_sbom = False
+            for key, task in new_state["scans"].items():
+                old = previous.get(key)
+                is_sbom = sbom_identity == task["identity"] and sbom is not None
+                if is_sbom:
+                    matched_sbom = True
+                    if task["status"] != "succeeded":
+                        raise StoreError("SBOM requires a successful scan")
+                if old is not None and old["status"] == task["status"] and not is_sbom:
+                    continue
+                try:
+                    record_path, _ = consumer.paths(task["identity"])
+                    raw_record = consumer.encode_record(task["identity"], task["status"], sbom if is_sbom else None)
+                except (ScanError, TypeError, KeyError) as exc:
+                    raise StoreError("Unable to create public scan record") from exc
+                if is_sbom:
+                    evidence = task.get("publication", {})
+                    declared = evidence.get("sbom_digest")
+                    digest = "sha256:" + hashlib.sha256(sbom).hexdigest()
+                    if declared is not None and declared != digest:
+                        raise StoreError("Publication digest does not match SBOM")
+                self._entry(root, record_path)
+                additions.append({"path": record_path, "contents": base64.b64encode(raw_record).decode("ascii")})
+            if sbom is not None and not matched_sbom:
+                raise StoreError("SBOM has no matching successful scan")
             if path is not None:
                 additions.append({"path": path,
                                   "contents": base64.b64encode(sbom).decode("ascii")})
@@ -276,8 +328,10 @@ class GitStore:
             new_root = self._root(commit)
             if self._entry(new_root, STATE_PATH) != _blob_sha(raw_state):
                 raise StoreError("Unexpected committed state; reread branch")
-            if path is not None and self._entry(new_root, path) != _blob_sha(sbom):
-                raise StoreError("Unexpected committed SBOM; reread branch")
+            for entry in additions[1:]:
+                content = base64.b64decode(entry["contents"], validate=True)
+                if self._entry(new_root, entry["path"]) != _blob_sha(content):
+                    raise StoreError("Unexpected committed catalog file; reread branch")
             return Snapshot(commit, json.loads(raw_state), sbom)
         except APIError as exc:
             raise StoreError("GitHub data operation failed") from exc

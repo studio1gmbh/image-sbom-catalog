@@ -25,6 +25,7 @@ from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
                             Request, build_opener)
 
 from scanner.git_store import APIError, MAX_SBOM, MAX_STATE, REF, STATE_PATH
+from scanner.consumer import FORMAT_PATH, MAX_RECORD
 from scanner.scan import REPOSITORY
 
 _API = "https://api.github.com"
@@ -33,6 +34,7 @@ _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,4096}\Z")
 _SBOM = re.compile(r"sboms/docker[.]io/(.+)/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]cdx[.]json\Z")
+_RECORD = re.compile(r"catalog/v1/records/docker[.]io/(.+)/~/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]json\Z")
 _SMALL_RESPONSE = 1024 * 1024
 _TREE_RESPONSE = 32 * 1024 * 1024
 _BLOB_RESPONSE = 50 * 1024 * 1024
@@ -68,16 +70,21 @@ def _check_sha(value):
 def _check_path(path):
     if path == STATE_PATH:
         return MAX_STATE
+    if path == FORMAT_PATH:
+        return MAX_RECORD
     if type(path) is not str or len(path) > 400:
         raise APIError(None, "Invalid addition path")
     match = _SBOM.fullmatch(path)
+    if match and len(match[1]) <= 255 and REPOSITORY.fullmatch(match[1]):
+        return MAX_SBOM
+    match = _RECORD.fullmatch(path)
     if not match or len(match[1]) > 255 or not REPOSITORY.fullmatch(match[1]):
         raise APIError(None, "Invalid addition path")
-    return MAX_SBOM
+    return MAX_RECORD
 
 
 def _additions(items):
-    if type(items) is not list or not 1 <= len(items) <= 2:
+    if type(items) is not list or not 1 <= len(items) <= MAX_STATE + 2:
         raise APIError(None, "Invalid additions")
     paths = set()
     result = []
@@ -101,6 +108,8 @@ def _additions(items):
         result.append({"path": path, "contents": content})
     if STATE_PATH not in paths:
         raise APIError(None, "State addition required")
+    if sum(1 for path in paths if _SBOM.fullmatch(path)) > 1:
+        raise APIError(None, "At most one SBOM addition is allowed")
     return result
 
 

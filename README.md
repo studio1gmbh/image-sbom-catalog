@@ -434,6 +434,78 @@ den Pfad `sboms/<registry>/<repository>/sha256-<vollständiger-digest>/<os>/<arc
 Der Helfer allein veröffentlicht nichts. Der interne Status liegt unter
 `state/state.json` auf `catalog-data` und hat Formatversion 3.
 
+### Consumer-Vertrag v1
+
+Dieser Vertrag gilt für den Datenbranch `catalog-data`, sobald der Scanner
+eingerichtet und unabhängig freigegeben ist. Seine Feldnamen, Bedeutung und
+Pfade sind für v1 fest; inkompatible Änderungen benötigen eine neue Version.
+`state/state.json` bleibt intern und ist kein Consumer-Vertrag.
+
+Der Initialisierungsmarker `catalog/v1/format.json` enthält exakt die
+UTF-8-Bytes `{"version":1}` gefolgt von einem Zeilenumbruch. Pro Scanidentität
+existiert höchstens ein UTF-8-JSON-Dokument unter
+`catalog/v1/records/docker.io/<repository>/~/sha256-<64hex>/linux/<arch>.json`.
+`<repository>` ist der kanonische, unveränderte Docker-Hub-Repository-Pfad,
+`<64hex>` der vollständige plattformspezifische Manifest-SHA-256 in
+Kleinbuchstaben und `<arch>` ist `amd64` oder `arm64`. ARM- und AMD64-Scans
+sind eigenständige Identitäten; ein Index-Digest ist keine Scanidentität.
+Der feste Trenner `~` ist kein gültiges Repository-Segment und verhindert
+Pfadkollisionen bei unterschiedlich tiefen Repository-Namen.
+Ein Dokument hat höchstens 2.048 Bytes, keine doppelten JSON-Schlüssel und
+ausschließlich die folgenden Felder:
+
+```json
+{
+  "version": 1,
+  "identity": {
+    "registry": "docker.io",
+    "repository": "library/redis",
+    "manifest-digest": "sha256:<64 lowercase hex characters>",
+    "platform": "linux/amd64"
+  },
+  "status": "succeeded",
+  "sbom": {
+    "path": "sboms/docker.io/library/redis/sha256-<64 lowercase hex characters>/linux/amd64.cdx.json",
+    "sha256": "sha256:<64 lowercase hex characters>"
+  }
+}
+```
+
+`identity` enthält genau diese vier Stringfelder. `status` ist `pending`,
+`running`, `failed` oder `succeeded`. Nur `succeeded` enthält das Feld
+`sbom`, bestehend aus exakt `path` und `sha256` der **exakten Dateibytes**.
+Der Pfad muss exakt aus der Identität abgeleitet sein. `pending` und `running`
+bedeuten nicht fertig; `failed` ist nach drei Versuchen terminal, kann aber
+durch manuellen Neustart wieder `pending` werden. Bei diesen drei Status darf
+`sbom` nicht vorhanden sein; eine eventuell ältere Datei ist kein aktueller
+Erfolg. Fehlerursachen, Issue-, PR- oder Kundendaten werden nicht ausgegeben.
+Indexauflösung und aggregierter Auftragsstatus sind nicht Teil von v1; ein
+fehlender ARM-Datensatz beweist daher nicht, dass ARM nicht verfügbar ist.
+Ein unverträglicher Datenbranch ohne v1-Marker wird nicht still migriert.
+
+Der Scanner schreibt jeden relevanten Scanstatus zusammen mit seinem Dokument
+und dem internen Zustand in einen Git-CAS-Commit; bei `succeeded` enthält
+derselbe Commit zusätzlich die SBOM. Parallel konkurrierende Updates werden
+nicht überschrieben. Zum Lesen zuerst den Branch auf **eine feste Commit-SHA**
+auflösen und Marker, Dokument und bei Erfolg die SBOM ausschließlich aus
+diesem Commit laden. Der Consumer muss Marker, Dokumentgröße, UTF-8, JSON ohne
+doppelte Felder, exakte Feldmengen/-typen, Identität, Status, Pfad, SBOM-Größe
+von höchstens 32 MiB und SBOM-SHA-256 prüfen sowie CycloneDX 1.7 und dessen
+Image-/Plattformfelder validieren. Ein nach vollständiger Prüfung des
+Commit-Baums nachweislich fehlendes Dokument bedeutet nur „kein
+veröffentlichter Datensatz“, nicht „nie angefordert“ oder „fehlgeschlagen“.
+Nicht erreichbarer Branch/Commit, fehlender oder ungültiger Marker,
+unvollständiger Baum, nicht reguläre Dateien, ungültiges Dokument oder eine
+bei `succeeded` fehlende bzw. abweichende SBOM bedeuten **unbekannt/inkonsistent**
+und dürfen nicht als Erfolg gelten. Eine isolierte HTTP-404-Antwort beweist
+keine Abwesenheit, wenn zugleich Ref oder Zugriffsrechte unklar sind.
+
+Status, Hash und derselbe Commit belegen nur Konsistenz, keine unabhängige
+Publisher- oder Scanherkunft. Für eine Vertrauensentscheidung sind die
+administrativen Modell-A-Voraussetzungen einschließlich Schutz, App-Identität,
+Bypässen und fortlaufender Überwachung separat zu prüfen; API-Prüfung und
+Push sind nicht atomar. Der Vertrag ist noch nicht produktiv ausgerollt.
+
 Der Issue-Workflow trennt Scan, Bundleprüfung und Publisher in eigene Jobs.
 Der lesende Prüfjob validiert Schema und Manifest-/Plattformbezug und liefert
 die Rohdatei als Artefakt. Der Publisher bindet dessen ID, Größe und Digest
