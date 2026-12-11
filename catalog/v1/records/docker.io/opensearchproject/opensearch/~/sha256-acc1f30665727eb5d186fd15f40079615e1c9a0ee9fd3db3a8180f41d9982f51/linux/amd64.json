@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:acc1f30665727eb5d186fd15f40079615e1c9a0ee9fd3db3a8180f41d9982f51","platform":"linux/amd64","registry":"docker.io","repository":"opensearchproject/opensearch"},"status":"running","version":1}
+{"identity":{"manifest-digest":"sha256:acc1f30665727eb5d186fd15f40079615e1c9a0ee9fd3db3a8180f41d9982f51","platform":"linux/amd64","registry":"docker.io","repository":"opensearchproject/opensearch"},"status":"pending","version":1}
