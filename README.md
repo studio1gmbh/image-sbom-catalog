@@ -370,6 +370,51 @@ menschlicher Dispatch-Absender wird akzeptiert; GitHub muss den Dispatch
 autorisieren. Neustart gilt nur für endgültig fehlgeschlagene Aufgaben. Eine
 Neuauflage einzelner Jobs desselben Runs wird abgewiesen.
 
+### Abschluss von Auftrags-Issues
+
+Nach einem erfolgreichen Lauf reserviert ein separater Job höchstens ein
+gespeichertes Issue per CAS auf `catalog-data`. Dafür müssen der primäre Scan
+und ein gegebenenfalls angeforderter Index samt ausgewähltem ARM-Scan
+erfolgreich sein; kein passendes ARM-Manifest ist ebenfalls ein gültiges
+Indexergebnis. An einem festen Datencommit prüft der Job Formatmarker, Record
+und tatsächliche SBOM-Bytes einschließlich SHA-256 für alle nötigen Scans.
+Der Commit, die gespeicherte Auftragsbindung und die getrennten Prüfungen
+belegen Konsistenz, keine unabhängige kryptographische Herkunft. Geschützte
+Refs, autorisierte Publisher und der geprüfte Workflow bleiben Vertrauensannahmen.
+
+Ein isolierter Job mit `contents: read` und `issues: write`, ohne Publisher-Key,
+prüft den gespeicherten Auftrag, Bot-Autor und unveränderten Issue-Body. Er
+kommentiert mit Links auf die geprüften SBOM-Dateien am festen Commit und
+schließt erst nach Bestätigung des genau passenden GitHub-Actions-Bot-Kommentars.
+Er verwendet keine Inhalte des Issue-Bodys als auszuführenden Code und verändert
+den Body nicht. Die Publisher-App behält ausschließlich `contents: write`.
+Das ausdrücklich angeforderte `GITHUB_TOKEN`-Recht `issues: write` muss durch
+alle wirksamen Repository-, Organisations- und Ereignisregeln tatsächlich
+verfügbar sein; dies ist nicht durch den Actions-Standard allein nachgewiesen.
+
+Ein unveränderlicher Intent wird **vor** dem Kommentar-POST gespeichert. Nur
+der direkte Nachfolgejob des erfolgreichen Reservierungslaufs darf posten;
+spätere Läufe suchen ausschließlich lesend nach dem exakten Bot-Kommentar.
+Bei unklarem Ausgang, auch nach einem Absturz vor dem POST, bleibt das Issue
+offen und der Lauf meldet einen Fehler. Betreiber müssen den Kommentar und
+den Abschluss manuell prüfen und gegebenenfalls selbst nachholen; ein fehlender
+Kommentar beweist nicht, dass ein alter POST nicht noch wirksam werden kann.
+Abschluss und Kommentar sind nicht atomar; ein bereits bestätigter Kommentar
+erlaubt einen erneuten Schließversuch. Auch Datencommit, Issue-Prüfung und
+GitHub-Issue-Mutation sind keine gemeinsame Transaktion. Falls GitHub denselben
+Job innerhalb einer Attempt mehrfach ausführt, sind doppelte Kommentare
+möglich; dafür ist keine Eintrittswahrscheinlichkeit bekannt. Kommentar- und
+Issue-Listen werden vollständig bis zu einer Grenze geprüft; bei Fehlern oder
+Überschreitung wird nicht geschlossen. Schedules verarbeiten bei Erfolg
+weitere Intents und deduplizierte Issues, jedoch höchstens einen neuen Intent
+pro Lauf.
+
+Das separate Ledger `state/issue-closures.json` enthält unveränderliche Intents;
+das State-Version-3-Format bleibt unverändert. Ältere Publisher erhalten beim
+Schreiben nicht veränderte Git-Dateien und damit auch das Ledger. Konkurrierende
+Schreibvorgänge werden über den Daten-Head-CAS abgegrenzt. Ein Zurücksetzen
+des Datenbranchs bleibt unzulässig.
+
 Für die dauerhafte Issue-Annahme wiederholt `scanner.intake.persist_opening`
 eindeutig abgelehnte CAS-Konflikte begrenzt nach erneutem Lesen und
 Validieren. Bei unklarem Schreibausgang meldet es nur dann Erfolg, wenn die

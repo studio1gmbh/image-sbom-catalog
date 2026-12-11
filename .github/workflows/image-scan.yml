@@ -349,9 +349,57 @@ jobs:
           PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
         run: python3 -m scanner.pipeline record-failure
 
+  reserve-issue:
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.dispatch.result == 'success' }}
+    needs: [preflight, dispatch, primary, handoff-validate, publish, index, commit-index, record-failure]
+    runs-on: ubuntu-24.04
+    environment: catalog-publisher
+    permissions:
+      contents: read
+    outputs:
+      issue: ${{ steps.reserve.outputs.issue }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scanner.issue_closure reserve
+
+  close-issues:
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.dispatch.result == 'success' }}
+    needs: [preflight, dispatch, reserve-issue]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SCANNER_REQUESTER_BOT_ID: ${{ vars.SCANNER_REQUESTER_BOT_ID }}
+          RESERVE_RESULT: ${{ needs.reserve-issue.result }}
+          RESERVED_ISSUE: ${{ needs.reserve-issue.outputs.issue }}
+        run: python3 -m scanner.issue_closure reconcile
+
   result:
     if: ${{ always() }}
-    needs: [request, restart-request, preflight, dispatch, primary, handoff-validate, publish, index, commit-index, record-failure]
+    needs: [request, restart-request, preflight, dispatch, primary, handoff-validate, publish, index, commit-index, record-failure, reserve-issue, close-issues]
     runs-on: ubuntu-24.04
     env:
       PREFLIGHT_RESULT: ${{ needs.preflight.result }}
@@ -360,11 +408,15 @@ jobs:
       TASK_KIND: ${{ needs.dispatch.outputs.kind }}
       PUBLISH_RESULT: ${{ needs.publish.result }}
       INDEX_COMMIT_RESULT: ${{ needs.commit-index.result }}
+      RESERVE_RESULT: ${{ needs.reserve-issue.result }}
+      CLOSE_RESULT: ${{ needs.close-issues.result }}
     steps:
       - run: |
           echo 'This run processes at most one catalog task; its result is not the aggregate issue status.' >> "$GITHUB_STEP_SUMMARY"
           test "$PREFLIGHT_RESULT" = success
           test "$DISPATCH_RESULT" = success
+          test "$RESERVE_RESULT" = success
+          test "$CLOSE_RESULT" = success
           if test "$READY" = false; then
             echo 'No task was ready; no publication is implied.' >> "$GITHUB_STEP_SUMMARY"
             exit 0

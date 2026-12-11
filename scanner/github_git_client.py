@@ -24,7 +24,7 @@ from urllib.error import HTTPError
 from urllib.request import (HTTPRedirectHandler, HTTPSHandler, ProxyHandler,
                             Request, build_opener)
 
-from scanner.git_store import APIError, MAX_SBOM, MAX_STATE, REF, STATE_PATH
+from scanner.git_store import APIError, CLOSURE_PATH, MAX_CLOSURES, MAX_SBOM, MAX_STATE, REF, STATE_PATH
 from scanner.consumer import FORMAT_PATH, MAX_RECORD
 from scanner.scan import REPOSITORY
 
@@ -70,6 +70,8 @@ def _check_sha(value):
 def _check_path(path):
     if path == STATE_PATH:
         return MAX_STATE
+    if path == CLOSURE_PATH:
+        return MAX_CLOSURES
     if path == FORMAT_PATH:
         return MAX_RECORD
     if type(path) is not str or len(path) > 400:

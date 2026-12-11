@@ -40,6 +40,24 @@ def need(result="success", **outputs):
 
 
 class WorkerWorkflowTests(unittest.TestCase):
+    def test_issue_closure_permissions_are_separated(self):
+        reserve = JOBS["reserve-issue"]
+        closer = JOBS["close-issues"]
+        self.assertIn("permission-contents: write", reserve)
+        self.assertNotIn("issues: write", reserve)
+        self.assertIn("issues: write", closer)
+        self.assertIn("contents: read", closer)
+        self.assertNotIn("PUBLISHER_TOKEN", closer)
+        self.assertNotIn("secrets.", closer)
+        self.assertIn("needs.reserve-issue.result", closer)
+        needs = {"preflight": need(), "dispatch": need(), "reserve-issue": need("failure")}
+        self.assertTrue(condition("reserve-issue", "schedule", needs))
+        self.assertTrue(condition("close-issues", "schedule", needs))
+        self.assertFalse(condition("close-issues", "schedule", needs, cancelled=True))
+        needs["preflight"] = need("failure")
+        self.assertFalse(condition("reserve-issue", "schedule", needs))
+        self.assertFalse(condition("close-issues", "schedule", needs))
+
     def test_issue_schedule_and_dispatch_run_both_task_branches(self):
         for event in ("issues", "schedule", "workflow_dispatch"):
             for kind in ("scans", "indexes"):
@@ -126,11 +144,14 @@ class WorkerWorkflowTests(unittest.TestCase):
         script = JOBS["result"].split("      - run: |\n", 1)[1]
         script = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
         base = {"PREFLIGHT_RESULT": "success", "DISPATCH_RESULT": "success", "READY": "false",
-                "TASK_KIND": "", "PUBLISH_RESULT": "skipped", "INDEX_COMMIT_RESULT": "skipped"}
+                "TASK_KIND": "", "PUBLISH_RESULT": "skipped", "INDEX_COMMIT_RESULT": "skipped",
+                "RESERVE_RESULT": "success", "CLOSE_RESULT": "success"}
         cases = [
             ({}, True),
             ({"PREFLIGHT_RESULT": "failure"}, False),
             ({"DISPATCH_RESULT": "failure"}, False),
+            ({"RESERVE_RESULT": "failure"}, False),
+            ({"CLOSE_RESULT": "failure"}, False),
             ({"READY": ""}, False),
             ({"READY": "unexpected", "TASK_KIND": "scans", "PUBLISH_RESULT": "success"}, False),
             ({"READY": "true", "TASK_KIND": "scans", "PUBLISH_RESULT": "success"}, True),
