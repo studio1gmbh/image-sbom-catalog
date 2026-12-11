@@ -1,0 +1,127 @@
+name: Manual image SBOM test (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 'Number of your open issue titled exactly [SBOM TEST]'
+        required: true
+        type: string
+      confirm:
+        description: 'Scan current issue body as a manual test; no catalog or durable status writes'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+  WORKFLOW_REF: ${{ github.workflow_ref }}
+
+jobs:
+  request:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      registry: ${{ steps.request.outputs.registry }}
+      repository: ${{ steps.request.outputs.repository }}
+      manifest_digest: ${{ steps.request.outputs.manifest_digest }}
+      platform: ${{ steps.request.outputs.platform }}
+    steps:
+      - name: Require authorized manual first attempt
+        run: |
+          test "$GITHUB_REPOSITORY" = studio1gmbh/image-sbom-catalog
+          test "$GITHUB_ACTOR_ID" = 1335755
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.manual_test issue
+
+  primary:
+    needs: request
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Require a new dispatch, not a job rerun
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - id: scan
+        uses: ./
+        with:
+          registry: ${{ needs.request.outputs.registry }}
+          repository: ${{ needs.request.outputs.repository }}
+          manifest-digest: ${{ needs.request.outputs.manifest_digest }}
+          platform: ${{ needs.request.outputs.platform }}
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: manual-scan-bundle-${{ github.run_id }}
+          path: |
+            ${{ steps.scan.outputs.sbom-path }}
+            ${{ steps.scan.outputs.syft-path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    needs: [request, primary]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - name: Verify same-run bundle in a separate read-only job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RESULT: ${{ needs.primary.result }}
+          PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}
+          IMAGE_REGISTRY: ${{ needs.request.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.request.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.request.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.request.outputs.platform }}
+        run: python3 -m scanner.manual_test verify
+      - name: Upload validated SBOM as raw data
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/manual-validated/sbom.cdx.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  result:
+    if: ${{ always() }}
+    needs: [request, primary, verify]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report manual test only
+        env:
+          REQUEST_RESULT: ${{ needs.request.result }}
+          SCAN_RESULT: ${{ needs.primary.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          echo 'Manual read-only test only: no catalog entry or durable scan status was written.' >> "$GITHUB_STEP_SUMMARY"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          if test "$REQUEST_RESULT" != success || test "$SCAN_RESULT" != success || test "$VERIFY_RESULT" != success; then
+            echo 'Manual test failed or was skipped; inspect the request, primary and verify jobs.' >&2
+            exit 1
+          fi
+          echo 'Download sbom.cdx.json for the validated CycloneDX 1.7 SBOM. The bundle artifact is untrusted until verification succeeds.' >> "$GITHUB_STEP_SUMMARY"
