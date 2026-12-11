@@ -294,6 +294,58 @@ class GitStoreTests(unittest.TestCase):
             persisted = intake.persist_opening(self.store, event, 5, ALLOW, 10)
         self.assertIn("1", persisted.state["issues"])
 
+    def test_opening_retries_a_ten_way_cas_race(self):
+        snapshot = self.store.read(allow_missing=True)
+        self.store.write(snapshot.commit, state.new_state(), initialize=True)
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        real_write = self.store.write
+        other_store = git_store.GitStore(self.server)
+        competing = []
+
+        def race(commit, updated, **kwargs):
+            if len(competing) < 9:
+                number = len(competing) + 2
+                competing.append(number)
+                other = copy.deepcopy(event)
+                other["issue"]["number"] = number
+                intake.persist_opening(other_store, other, 5, ALLOW, 10)
+            return real_write(commit, updated, **kwargs)
+
+        with mock.patch.object(self.store, "write", side_effect=race):
+            persisted = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertEqual(set(persisted.state["issues"]), {str(number) for number in range(1, 11)})
+        self.assertEqual(len(persisted.state["scans"]), 1)
+
+    def test_opening_retries_unknown_write_after_stale_readback(self):
+        snapshot = self.initialize()
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 2, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        real_write, real_read = self.store.write, self.store.read
+        writes = []
+        stale = [False]
+
+        def unknown(commit, updated, **kwargs):
+            writes.append(True)
+            result = real_write(commit, updated, **kwargs)
+            if len(writes) == 1:
+                raise git_store.StoreError("unknown push outcome")
+            return result
+
+        def stale_read(*args, **kwargs):
+            if writes and not stale[0]:
+                stale[0] = True
+                return snapshot
+            return real_read(*args, **kwargs)
+
+        with mock.patch.object(self.store, "write", side_effect=unknown), \
+                mock.patch.object(self.store, "read", side_effect=stale_read):
+            persisted = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertIn("2", persisted.state["issues"])
+        self.assertEqual(len(writes), 1)
+
     def test_opening_conflicts_are_bounded_and_never_acknowledge_missing_issue(self):
         snapshot = self.store.read(allow_missing=True)
         self.store.write(snapshot.commit, state.new_state(), initialize=True)
@@ -340,7 +392,7 @@ class GitStoreTests(unittest.TestCase):
         before = self.server.calls
         with self.assertRaises(git_store.StoreError):
             intake.persist_opening(self.store, event, 5, ALLOW, 11)
-        self.assertEqual(self.server.calls, before + 1)
+        self.assertEqual(self.server.calls, before + 11)
         self.assertNotIn("2", self.store.read().state["issues"])
 
     def test_opening_unknown_outcome_cannot_accept_changed_issue_or_unreadable_state(self):

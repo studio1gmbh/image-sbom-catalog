@@ -77,7 +77,51 @@ class DispatchTests(unittest.TestCase):
         before = self.server.calls
         with self.assertRaisesRegex(git_store.StoreError, "not confirmed"):
             dispatch.claim_next(self.store, self.api, 21, ALLOW)
-        self.assertEqual(self.server.calls, before + 1)
+        self.assertEqual(self.server.calls, before + 11)
+
+    def test_claim_retries_a_ten_way_cas_race(self):
+        real_claim = self.store.claim
+        calls = []
+
+        def race(commit, *args, **kwargs):
+            calls.append(True)
+            if len(calls) < 10:
+                snapshot = self.store.read()
+                self.store.write(snapshot.commit, snapshot.state)
+            return real_claim(commit, *args, **kwargs)
+
+        with mock.patch.object(self.store, "claim", side_effect=race):
+            claim = dispatch.claim_next(self.store, self.api, 20, ALLOW)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(claim.snapshot.state["scans"][self.scan]["run_binding"]["active"], 20)
+
+    def test_claim_tracks_fences_across_stale_unknown_readbacks(self):
+        base = self.store.read()
+        real_claim, real_read = self.store.claim, self.store.read
+        calls = []
+        stale = [False]
+
+        def unknown(commit, *args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                raise git_store.StoreError("unknown before persistence")
+            result = real_claim(commit, *args, **kwargs)
+            if len(calls) == 2:
+                raise git_store.StoreError("unknown after persistence")
+            return result
+
+        def stale_read(*args, **kwargs):
+            if len(calls) == 2 and not stale[0]:
+                stale[0] = True
+                return base
+            return real_read(*args, **kwargs)
+
+        with mock.patch.object(self.store, "claim", side_effect=unknown), \
+                mock.patch.object(self.store, "read", side_effect=stale_read):
+            claim = dispatch.claim_next(self.store, self.api, 20, ALLOW)
+        self.assertEqual(claim.snapshot.state["scans"][self.scan]["run_binding"]["active"], 20)
+        self.assertEqual(claim.token[4], claim.snapshot.state["scans"][self.scan]["claim_id"])
+        self.assertEqual(self.server.calls, 3)
 
     def test_conflict_reloads_and_claims_only_one_task(self):
         real_claim = self.store.claim

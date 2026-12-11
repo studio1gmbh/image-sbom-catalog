@@ -40,6 +40,24 @@ def need(result="success", **outputs):
 
 
 class WorkerWorkflowTests(unittest.TestCase):
+    def test_catalog_writers_share_bounded_queue_without_serializing_scans(self):
+        writers = ("dispatch", "publish", "commit-index", "record-failure", "reserve-issue")
+        groups = set()
+        for job in writers:
+            with self.subTest(job=job):
+                match = re.search(
+                    r"^    concurrency:\n      group: (.+)\n      queue: max$",
+                    JOBS[job],
+                    re.M,
+                )
+                self.assertIsNotNone(match)
+                groups.add(match.group(1))
+                self.assertNotIn("cancel-in-progress:", JOBS[job])
+        self.assertEqual(groups, {"image-sbom-catalog-data-writers-${{ github.repository }}"})
+        for job in ("primary", "index", "handoff-validate"):
+            with self.subTest(job=job):
+                self.assertIsNone(re.search(r"^    concurrency:", JOBS[job], re.M))
+
     def test_issue_closure_permissions_are_separated(self):
         reserve = JOBS["reserve-issue"]
         closer = JOBS["close-issues"]

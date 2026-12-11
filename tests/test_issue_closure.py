@@ -140,20 +140,39 @@ class IssueClosureTests(unittest.TestCase):
                 issue_closure.reconcile(self.store, self.api, self.env, ALLOW, "1")
         self.assertEqual(self.api.posts, 0)
 
-    def test_uncertain_cas_never_grants_post_and_intent_is_immutable(self):
+    def test_uncertain_cas_grants_post_only_after_durable_readback(self):
         self.succeed()
         self.server.fail = "timeout"
-        with self.assertRaises(git_store.StoreError):
-            issue_closure.reserve(self.store, 20, ALLOW)
+        self.assertEqual(issue_closure.reserve(self.store, 20, ALLOW), "1")
         self.server.fail = None
         snapshot = self.store.read()
         intents = self.store.read_closure_intents(snapshot.commit, snapshot.state)
-        self.assertIn("1", intents)
+        self.assertEqual(intents["1"], {"commit": self.snapshot.commit, "run": 20})
         del intents["1"]
         with self.assertRaises(git_store.StoreError):
             self.store.write(snapshot.commit, snapshot.state, closure_intents=intents)
         with self.assertRaises(ScanError):
             issue_closure.reconcile(self.store, self.api, dict(self.env, GITHUB_RUN_ID="21"), ALLOW, "")
+        self.assertEqual(self.api.posts, 0)
+
+    def test_unknown_reservation_without_mutation_retries_after_readback(self):
+        self.succeed()
+        original_write = self.store.write
+        calls = 0
+
+        def fail_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise git_store.StoreError("unknown outcome")
+            return original_write(*args, **kwargs)
+
+        with mock.patch.object(self.store, "write", side_effect=fail_once):
+            self.assertEqual(issue_closure.reserve(self.store, 20, ALLOW), "1")
+        self.assertEqual(calls, 2)
+        snapshot = self.store.read()
+        self.assertEqual(self.store.read_closure_intents(snapshot.commit, snapshot.state)["1"],
+                         {"commit": self.snapshot.commit, "run": 20})
         self.assertEqual(self.api.posts, 0)
 
     def test_competing_head_update_never_grants_post(self):

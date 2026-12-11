@@ -148,6 +148,22 @@ class IsolatedPublisherTests(unittest.TestCase):
         self.assertEqual(operation.call_count, 2)
         self.assertEqual(result.state["scans"][self.key]["status"], "succeeded")
 
+    def test_unknown_publication_without_mutation_retries_same_active_fence(self):
+        real = self.store.commit_scan_unchecked
+        calls = 0
+
+        def fail_once(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise git_store.StoreError("unknown push outcome")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(self.store, "commit_scan_unchecked", side_effect=fail_once):
+            result = self.publish()
+        self.assertEqual(calls, 2)
+        self.assertEqual(result.state["scans"][self.key]["status"], "succeeded")
+
     def test_limit_sized_raw_sbom_is_committed_without_parsing(self):
         data = b"x" * git_store.MAX_SBOM
         (Path(self.temp.name) / "sbom.cdx.json").write_bytes(data)

@@ -85,6 +85,9 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'issues' && needs.request.result == 'success') || (github.event_name == 'workflow_dispatch' && needs.restart-request.result == 'success')) }}
     needs: [request, restart-request, preflight]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
     environment: catalog-publisher
     outputs:
       ready: ${{ steps.claim.outputs.ready }}
@@ -222,6 +225,9 @@ jobs:
     needs: [dispatch, primary, handoff-validate]
     if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' && needs.primary.result == 'success' && needs.primary.outputs.artifact_id != '' && needs.handoff-validate.result == 'success' && needs.handoff-validate.outputs.artifact_id != '' && needs.handoff-validate.outputs.upload_sha256 != '' && needs.handoff-validate.outputs.sbom_size != '' && needs.handoff-validate.outputs.sbom_sha256 != '' }}
     runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
     environment: catalog-publisher
     permissions:
       contents: read
@@ -274,6 +280,9 @@ jobs:
     needs: [dispatch, index]
     if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'indexes' && needs.index.result == 'success' }}
     runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
     environment: catalog-publisher
     permissions:
       contents: read
@@ -314,6 +323,9 @@ jobs:
     if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && ((needs.dispatch.outputs.kind == 'scans' && (needs.primary.result == 'failure' || needs.handoff-validate.result == 'failure' || needs.publish.result == 'failure')) || (needs.dispatch.outputs.kind == 'indexes' && (needs.index.result == 'failure' || needs.commit-index.result == 'failure'))) }}
     needs: [dispatch, primary, handoff-validate, publish, index, commit-index]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
     environment: catalog-publisher
     env:
       TASK_KIND: ${{ needs.dispatch.outputs.kind }}
@@ -353,6 +365,9 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.dispatch.result == 'success' }}
     needs: [preflight, dispatch, primary, handoff-validate, publish, index, commit-index, record-failure]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
     environment: catalog-publisher
     permissions:
       contents: read

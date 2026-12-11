@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from scanner.git_store import Conflict, Snapshot, StoreError
+from scanner.git_store import MAX_CAS_RETRIES, Conflict, Snapshot, StoreError
 from scanner.request import parse_request
 from scanner.scan import ScanError
 from scanner.state import StateError, validate_state
@@ -24,16 +24,16 @@ def _claim_fingerprint(task):
     return (task["status"], task["run"], task["attempt"], task["claim_id"], task["lease_until"])
 
 
-def recover_expired_claims(store, now, *, max_items=100, max_conflicts=3):
+def recover_expired_claims(store, now, *, max_items=100, max_conflicts=MAX_CAS_RETRIES):
     """Revoke observed expired claims through CAS without replaying newer claims.
 
     The caller must obtain ``now`` from an authenticated trusted clock and
     authorize this execution. A successful revocation schedules a pending retry
     or terminal failure; this function does not launch a scanner. A timeout is
-    never retried unless a fresh read proves the original fence is already gone.
+    retried only after a fresh read confirms the exact original fence remains.
     """
     if (type(now) is not int or now < 0 or type(max_items) is not int or not 1 <= max_items <= 100
-            or type(max_conflicts) is not int or not 0 <= max_conflicts <= 10):
+            or type(max_conflicts) is not int or not 0 <= max_conflicts <= MAX_CAS_RETRIES):
         raise ScanError("Invalid recovery limits or trusted time")
     snapshot = store.read()
     validate_state(snapshot.state)
@@ -73,14 +73,14 @@ def recover_expired_claims(store, now, *, max_items=100, max_conflicts=3):
                     snapshot = current
                     superseded += 1
                     break
-                if current.commit != snapshot.commit and attempt < max_conflicts:
+                if attempt < max_conflicts:
                     snapshot = current
                     continue
                 raise StoreError("Recovery outcome unknown; original claim remains") from original
     return RecoveryReport(snapshot, recovered, superseded)
 
 
-def recover_with_github_clock(store, api, *, max_items=100, max_conflicts=3):
+def recover_with_github_clock(store, api, *, max_items=100, max_conflicts=MAX_CAS_RETRIES):
     """Use the authenticated GitHub response clock, not the runner's clock."""
     return recover_expired_claims(store, api.server_time(),
                                   max_items=max_items, max_conflicts=max_conflicts)
