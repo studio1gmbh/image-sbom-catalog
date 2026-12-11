@@ -319,7 +319,7 @@ Keiner dieser Ansätze ist hier aktiviert oder bereits betrieblich nachgewiesen.
 Für die weitere Umsetzung wurde **Ansatz 1** gewählt: unabhängige
 administrative Prüfung und laufende Überwachung als Vertrauensannahme. Der
 Publisher soll ausschließlich das Environment `catalog-publisher` auf
-`main` verwenden. Der Staging- und der Issue-Workflow prüfen mit `scanner.environment_guard`
+`main` verwenden. Der Issue-Workflow prüft mit `scanner.environment_guard`
 in einem separaten Read-only-Job, ob das Environment existiert und genau eine
 explizite Branch-Policy `main` ohne Tag- oder weitere Muster enthält. Diese
 Prüfung verlangt zusätzlich aktive PR-Review-, Lösch- und Rewind-Regeln für
@@ -539,7 +539,7 @@ Ohne diesen Kontext wird abgewiesen; die unabhängige Autorisierung des
 Workflow-Commits ist eine administrative Vertrauensannahme. Insbesondere sind frei übergebene
 Artefakt-IDs oder selbst behauptete Attestierungen kein Herkunftsnachweis.
 
-`scanner.bundle` prüft im Staging und im lesenden Prüfjob ein
+`scanner.bundle` prüft im lesenden Prüfjob ein
 größenbegrenztes ZIP mit genau `syft.json` und `bom.cdx.json`: Archiv-Digest,
 JSON, Manifest-/Config-Digests, Image- und Plattformidentität sowie
 CycloneDX-Schema. Es führt keinen Bundle-Inhalt aus und veröffentlicht nichts.
@@ -574,15 +574,6 @@ GitHub begrenzt
 [Job-Outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs)
 auf 1 MB pro Job, approximiert nach UTF-16; möglicherweise als Secrets
 erkannte Outputs werden ausgelassen und müssen zum Fehler führen.
-
-Der Staging-Workflow überträgt rein lesend eine validierte SBOM als Rohdatei:
-Ein Prüfjob validiert das Same-Run-Bundle und lädt die SBOM als unveränderliches
-Artefakt hoch; ein separater Empfänger lädt dessen ID aus dem direkten
-`needs`-Output und prüft GitHub-Metadaten, Größe und SHA-256. Er entpackt oder
-parst das Dokument nicht. Fehlende, abgelaufene oder abweichende Daten schlagen
-fehl. Die bisherige 256-KiB-Output-Grenze entfällt. Dies ist weder eine
-Commit-Freigabe noch ein produktiver Publisher; die produktive Runner-Isolation
-ist nicht nachgewiesen.
 
 Ein lokaler Scan von
 `docker.io/opensearchproject/opensearch@sha256:acc1f30665727eb5d186fd15f40079615e1c9a0ee9fd3db3a8180f41d9982f51`
