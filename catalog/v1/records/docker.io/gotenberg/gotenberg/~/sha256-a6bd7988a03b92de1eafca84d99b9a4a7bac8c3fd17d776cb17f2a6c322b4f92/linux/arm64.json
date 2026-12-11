@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:a6bd7988a03b92de1eafca84d99b9a4a7bac8c3fd17d776cb17f2a6c322b4f92","platform":"linux/arm64","registry":"docker.io","repository":"gotenberg/gotenberg"},"status":"pending","version":1}
+{"identity":{"manifest-digest":"sha256:a6bd7988a03b92de1eafca84d99b9a4a7bac8c3fd17d776cb17f2a6c322b4f92","platform":"linux/arm64","registry":"docker.io","repository":"gotenberg/gotenberg"},"status":"running","version":1}
