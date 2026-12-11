@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:784c64a831a6005c2f37c2a3442beb9713360aa91f4c8c89e85af2a0e8428c1d","platform":"linux/amd64","registry":"docker.io","repository":"library/redis"},"status":"pending","version":1}
+{"identity":{"manifest-digest":"sha256:784c64a831a6005c2f37c2a3442beb9713360aa91f4c8c89e85af2a0e8428c1d","platform":"linux/amd64","registry":"docker.io","repository":"library/redis"},"status":"running","version":1}
