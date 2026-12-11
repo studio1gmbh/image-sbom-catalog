@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:76c33006daab3dcf0b1a4c6ffaa19b323d2a66448bed29a5d1859724c11e99ba","platform":"linux/amd64","registry":"docker.io","repository":"cars10/elasticvue"},"status":"pending","version":1}
+{"identity":{"manifest-digest":"sha256:76c33006daab3dcf0b1a4c6ffaa19b323d2a66448bed29a5d1859724c11e99ba","platform":"linux/amd64","registry":"docker.io","repository":"cars10/elasticvue"},"status":"running","version":1}
