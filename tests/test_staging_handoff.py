@@ -96,20 +96,6 @@ class StagingHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ScanError, "32 MiB"):
             staging_handoff.prepare(b"x" * (git_store.MAX_SBOM + 1), self.root / "oversized")
 
-    def test_workflow_uses_raw_artifact_and_read_only_receiver(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/issue-scan-staging.yml").read_text()
-        validator = workflow.split("  handoff-validate:\n", 1)[1].split("  handoff-receive:\n", 1)[0]
-        receiver = workflow.split("  handoff-receive:\n", 1)[1].split("  index:\n", 1)[0]
-        self.assertIn("archive: false", validator)
-        self.assertIn("steps.upload.outputs.artifact-id", validator)
-        self.assertIn("needs.handoff-validate.outputs.artifact_id", receiver)
-        self.assertIn("skip-decompress: true", receiver)
-        self.assertIn("digest-mismatch: error", receiver)
-        self.assertLess(receiver.index("staging_handoff preflight"), receiver.index("actions/download-artifact@"))
-        self.assertNotIn("contents: write", workflow)
-        self.assertNotIn("secrets.", workflow)
-        self.assertIn("exit 1", workflow.split("  not-published:\n", 1)[1])
-
 
 class LargeGitTransportTests(unittest.TestCase):
     def test_large_raw_handoff_through_graphql_http_fake(self):

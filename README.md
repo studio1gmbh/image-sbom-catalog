@@ -98,9 +98,12 @@ erzwungen; auch der Titel muss deshalb von der Auftraggeber-App vor dem
 
 `python3 -m scanner.issue` prüft ein
 `issues.opened`-Ereignis anhand der konfigurierten numerischen
-`SCANNER_REQUESTER_BOT_ID` prüfen. Ohne korrekt konfigurierte Bot-ID oder bei
+`SCANNER_REQUESTER_BOT_ID`. Ohne korrekt konfigurierte Bot-ID oder bei
 anderem Sender/Autor wird es abgelehnt. Die Prüfung nach Erstellung ersetzt
 nicht die notwendige Prüfung vor dem öffentlichen POST.
+Ein GitHub-App-Installationstoken kann den Issue-Workflow auslösen; durch das
+`GITHUB_TOKEN` erzeugte `issues.opened`-Ereignisse lösen ihn
+[nicht aus](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
 
 Der Index-Kern kann aus einem per Digest fixierten Docker-Hub-Index ein
 zusätzliches ARM64-Manifest ermitteln. Er prüft den Index-Digest und die
@@ -132,35 +135,6 @@ GitHub-/HTTP-Nachbildung wurden Adapter und Speicher einmal gegen GitHub auf
 einem temporären Test-Branch getestet (siehe unten). Der Issue-Workflow
 verwendet den Git-Push-Adapter; der gesamte produktive Ablauf und die
 betriebliche Einrichtung wurden noch nicht auf GitHub geprüft.
-
-### Nicht publizierender Workflow
-
-`.github/workflows/issue-scan-staging.yml` ist ein nicht privilegierter
-Zwischenschritt für `issues.opened`: Der Trigger muss auf dem Default-Branch
-vorliegen; die Repository-Variable `SCANNER_REQUESTER_BOT_ID` muss die
-numerische Bot-User-ID der vertrauenswürdigen Auftraggeber-App enthalten.
-Ein GitHub-App-Installationstoken kann den Workflow auslösen; Ereignisse durch
-das `GITHUB_TOKEN` tun dies für `issues.opened` nicht.
-[GitHub-Dokumentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
-
-Der Workflow validiert den unveränderten Ereignisinhalt und Bot-Identität,
-scannt das primäre Manifest und prüft einen optionalen Index unabhängig davon;
-ein geeignetes ARM64-Manifest wird in einem eigenen Job gescannt. Index- und
-Scanfehler werden je zweimal nach 60 und 120 Sekunden wiederholt. Jeder Job
-akzeptiert ausschließlich den ersten Run-Attempt, auch bei Wiederholung
-einzelner Jobs. Abhängigkeiten und Binary-Digests sind festgelegt;
-Scan-Jobs erhalten nur `contents: read`. Der primäre Scan lädt ein
-kurzlebiges Artefakt aus SBOM und Syft-JSON hoch; ein frischer Job prüft dessen
-direkt über `needs.primary.outputs` erhaltene Artefakt-ID, GitHub-Run- und
-Job-Metadaten, Archiv-Digest, Manifest-/Config-Digests und das
-CycloneDX-1.7-Schema mit `actions: read`. Dies demonstriert die
-Same-Run-Bindung, autorisiert aber keine Veröffentlichung: Der ausgeführte
-Commit ist nicht unabhängig als vertrauenswürdig nachgewiesen.
-Der Prüf-Job schlägt daher **absichtlich fehl**. Es werden weder Katalogeinträge
-noch Status veröffentlicht. Der abschließende Job schlägt ebenfalls fehl, damit
-dieser Zwischenstand nicht als abgeschlossener Auftrag erscheint.
-Ein Job- oder Run-Rerun und dieser Workflow selbst bieten noch keine Recovery,
-Warteschlange oder dauerhafte Deduplizierung. Nicht in Produktion verwenden.
 
 ## Manueller Read-only-Test mit einem eigenen Issue
 

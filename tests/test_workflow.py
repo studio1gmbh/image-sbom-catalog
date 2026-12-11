@@ -276,23 +276,6 @@ class StagingBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ScanError, "Untrusted"):
             client.archive(10)
 
-    def test_workflow_binds_direct_job_output_on_fresh_read_only_runner(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/issue-scan-staging.yml").read_text()
-        primary = workflow.split("  primary:\n", 1)[1].split("  verify-primary:\n", 1)[0]
-        verifier = workflow.split("  verify-primary:\n", 1)[1].split("  index:\n", 1)[0]
-        self.assertIn("artifact_id: ${{ steps.upload.outputs.artifact-id }}", primary)
-        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", primary)
-        self.assertIn("steps.scan.outputs.sbom-path", primary)
-        self.assertIn("steps.scan.outputs.syft-path", primary)
-        self.assertIn("needs: [request, primary]", verifier)
-        self.assertIn("runs-on: ubuntu-24.04", verifier)
-        self.assertIn("actions: read", verifier)
-        self.assertIn("PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}", verifier)
-        self.assertIn("ref: ${{ github.workflow_sha }}", verifier)
-        self.assertIn("run: python3 -m scanner.staging_verify", verifier)
-        self.assertNotIn("contents: write", workflow)
-        self.assertNotIn("secrets.", workflow)
-
 
 if __name__ == "__main__":
     unittest.main()
