@@ -38,6 +38,11 @@ _PUBLICATION_FIELDS = {
     "job_id", "artifact_id", "archive_digest", "approval_authority",
     "approval_id", "approval_digest",
 }
+_MODEL_A_PUBLICATION_FIELDS = {
+    "repository_id", "workflow_id", "workflow_path", "head_sha", "run_id",
+    "job_id", "artifact_id", "archive_digest", "validation_job_id",
+    "validated_artifact_id", "sbom_digest", "environment_id", "environment_policy_id", "trust_model",
+}
 
 
 def _time(value):
@@ -114,8 +119,9 @@ def validate_state(state):
     for kind in _KINDS:
         for key, task in state[kind].items():
             fields = _TASK_FIELDS | ({"resolution"} if kind == "indexes" else set())
+            optional = {"run_binding"} | ({"publication"} if kind == "scans" else set())
             if (type(task) is not dict or not fields <= set(task)
-                    or set(task) - fields - ({"run_binding", "publication"} if kind == "scans" else set())):
+                    or set(task) - fields - optional):
                 raise StateError("Invalid task")
             binding = task.get("run_binding")
             if "run_binding" in task and binding is None:
@@ -132,7 +138,8 @@ def validate_state(state):
                     raise StateError("Invalid GitHub run binding")
             if "publication" in task:
                 publication = task["publication"]
-                if (type(publication) is not dict or set(publication) != _PUBLICATION_FIELDS
+                if (type(publication) is not dict
+                        or set(publication) not in (_PUBLICATION_FIELDS, _MODEL_A_PUBLICATION_FIELDS)
                         or task["status"] != "succeeded" or binding is None
                         or binding["active"] is not None
                         or any(type(publication[k]) is not int or publication[k] <= 0
@@ -141,11 +148,22 @@ def validate_state(state):
                         or type(publication["head_sha"]) is not str or not COMMIT.fullmatch(publication["head_sha"])
                         or type(publication["workflow_path"]) is not str
                         or not WORKFLOW_PATH.fullmatch(publication["workflow_path"])
-                        or any(type(publication[k]) is not str or not DIGEST.fullmatch(publication[k])
-                               for k in ("archive_digest", "approval_digest"))
-                        or any(type(publication[k]) is not str or not _LABEL.fullmatch(publication[k])
-                               for k in ("approval_authority", "approval_id"))):
+                        or type(publication["archive_digest"]) is not str
+                        or not DIGEST.fullmatch(publication["archive_digest"])):
                     raise StateError("Invalid publication evidence")
+                if set(publication) == _PUBLICATION_FIELDS:
+                    if (type(publication["approval_digest"]) is not str
+                            or not DIGEST.fullmatch(publication["approval_digest"])
+                            or any(type(publication[k]) is not str or not _LABEL.fullmatch(publication[k])
+                                   for k in ("approval_authority", "approval_id"))):
+                        raise StateError("Invalid publication approval")
+                elif (publication["trust_model"] != "administrative-environment"
+                      or any(type(publication[k]) is not int or publication[k] <= 0
+                             for k in ("validation_job_id", "validated_artifact_id",
+                                       "environment_id", "environment_policy_id"))
+                      or type(publication["sbom_digest"]) is not str
+                      or not DIGEST.fullmatch(publication["sbom_digest"])):
+                    raise StateError("Invalid administrative-environment publication evidence")
             plan[kind][key] = task["identity"]
             if (type(task["run"]) is not int or task["run"] < 1
                     or type(task["attempt"]) is not int or not 0 <= task["attempt"] <= 3):
@@ -270,7 +288,7 @@ def claim(state, kind, key, now, lease_seconds, claim_id, *, github_run_id=None)
         raise StateError("Task is not ready")
     binding = task.get("run_binding")
     if github_run_id is not None:
-        if kind != "scans" or type(github_run_id) is not int or github_run_id <= 0:
+        if type(github_run_id) is not int or github_run_id <= 0:
             raise StateError("Invalid GitHub run ID")
         if binding is None and (task["run"] != 1 or task["attempt"] != 0):
             raise StateError("Earlier task attempts have no GitHub run binding")
@@ -392,6 +410,8 @@ def _resolve_index(state, token, now, arm_digest, *, require_unexpired):
         resolution = {"outcome": "arm", "manifest-digest": arm_digest, "scan": arm_id}
     result[kind][key].update(status="succeeded", updated_at=now, lease_until=None,
                              claim_id=None, resolution=resolution)
+    if "run_binding" in result[kind][key]:
+        result[kind][key]["run_binding"]["active"] = None
     validate_state(result)
     return result
 

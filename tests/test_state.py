@@ -62,6 +62,21 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state.request_status(scan, request_id), "succeeded")
         self.assertEqual(state.request_status(scan, self.requests[INDEX2["index-digest"]]), "pending")
 
+    def test_index_run_binding_prevents_replay_after_failure_and_recovery(self):
+        key = self.indexes[0]
+        current, first = state.claim(self.initial, "indexes", key, 10, 10, "first", github_run_id=20)
+        current = state.recover(current, "indexes", key, 20)
+        with self.assertRaises(state.StateError):
+            state.claim(current, "indexes", key, 80, 10, "replay", github_run_id=20)
+        with self.assertRaises(state.StateError):
+            state.claim(current, "indexes", key, 80, 10, "unbound")
+        current, second = state.claim(current, "indexes", key, 80, 10, "second", github_run_id=21)
+        with self.assertRaises(state.StateError):
+            state.resolve_index_with_cas_fence(current, first, 81, None)
+        current = state.resolve_index_with_cas_fence(current, second, 81, None)
+        state.validate_state(current)
+        self.assertEqual(current["indexes"][key]["run_binding"], {"active": None, "used": [20, 21]})
+
     def test_retry_terminal_restart_and_fencing(self):
         current = self.initial
         tokens = []

@@ -113,16 +113,16 @@ def number(value):
     return int(value)
 
 
-def _validated_staging_sbom(env, api, allowlist):
+def _validated_staging_sbom(env, api, allowlist, *, events=("issues",), workflow_path=WORKFLOW_PATH):
     """Return parsed bundle SBOM for read-only staging, not provenance."""
     repo = env.get("GITHUB_REPOSITORY")
     sha = env.get("WORKFLOW_SHA")
     if (not isinstance(repo, str) or not REPOSITORY.fullmatch(repo)
             or not isinstance(sha, str) or not COMMIT.fullmatch(sha)
             or sha != env.get("GITHUB_SHA")
-            or env.get("WORKFLOW_REF") != repo + "/" + WORKFLOW_PATH + "@refs/heads/main"
+            or env.get("WORKFLOW_REF") != repo + "/" + workflow_path + "@refs/heads/main"
             or env.get("GITHUB_REF") != "refs/heads/main"
-            or env.get("GITHUB_EVENT_NAME") != "issues"
+            or env.get("GITHUB_EVENT_NAME") not in events
             or env.get("GITHUB_RUN_ATTEMPT") != "1"
             or env.get("PRODUCER_RESULT") != "success"):
         raise ScanError("Invalid same-run workflow context")
@@ -135,12 +135,13 @@ def _validated_staging_sbom(env, api, allowlist):
         raise ScanError("Missing scan identity")
     validate_request(*identity, allowlist)
 
-    workflow = api.json("/actions/workflows/issue-scan-staging.yml")
+    workflow = api.json("/actions/workflows/" + workflow_path.rsplit("/", 1)[-1])
     if (not isinstance(workflow, dict) or type(workflow.get("id")) is not int
-            or workflow["id"] <= 0 or workflow.get("path") != WORKFLOW_PATH):
+            or workflow["id"] <= 0 or workflow.get("path") != workflow_path):
         raise ScanError("Unexpected workflow metadata")
     run = api.json("/actions/runs/{}".format(run_id))
-    verify_first_attempt_run(run, run_id, workflow["id"], WORKFLOW_PATH, repo_id, sha, "issues")
+    verify_first_attempt_run(run, run_id, workflow["id"], workflow_path, repo_id, sha,
+                             env.get("GITHUB_EVENT_NAME"))
     pages = []
     for page in range(1, 102):
         result = api.json("/actions/runs/{}/attempts/1/jobs?per_page=100&page={}".format(run_id, page))

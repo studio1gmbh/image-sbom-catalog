@@ -30,16 +30,16 @@ def prepare(sbom, path):
     return len(sbom), hashlib.sha256(sbom).hexdigest()
 
 
-def check_context(env):
+def check_context(env, *, events=("issues",), workflow_path=WORKFLOW_PATH):
     repo, sha = env.get("GITHUB_REPOSITORY"), env.get("WORKFLOW_SHA")
     if (env.get("VALIDATOR_RESULT") != "success"
             or env.get("GITHUB_RUN_ATTEMPT") != "1"
             or env.get("GITHUB_REF") != "refs/heads/main"
-            or env.get("GITHUB_EVENT_NAME") != "issues"
+            or env.get("GITHUB_EVENT_NAME") not in events
             or not isinstance(repo, str) or not REPOSITORY.fullmatch(repo)
             or not isinstance(sha, str) or not COMMIT.fullmatch(sha)
             or env.get("GITHUB_SHA") != sha
-            or env.get("WORKFLOW_REF") != repo + "/" + WORKFLOW_PATH + "@refs/heads/main"):
+            or env.get("WORKFLOW_REF") != repo + "/" + workflow_path + "@refs/heads/main"):
         raise ScanError("Invalid same-run validation context")
     run_id = number(env.get("GITHUB_RUN_ID"))
     repo_id = number(env.get("GITHUB_REPOSITORY_ID"))
@@ -55,8 +55,9 @@ def check_context(env):
     return run_id, repo_id, artifact_id, int(size), digest, sha
 
 
-def _receive(env, api, directory, *, capture):
-    run_id, repo_id, artifact_id, size, digest, sha = check_context(env)
+def _receive(env, api, directory, *, capture, events=("issues",), workflow_path=WORKFLOW_PATH):
+    run_id, repo_id, artifact_id, size, digest, sha = check_context(env, events=events,
+                                                                    workflow_path=workflow_path)
     artifact = api.json("/actions/artifacts/{}".format(artifact_id))
     expected = verify_artifact_metadata(artifact, artifact_id, run_id, repo_id, sha)
     if expected != "sha256:" + digest or type(artifact.get("size_in_bytes")) is not int \
@@ -96,13 +97,13 @@ def receive(env, api, directory):
     return _receive(env, api, directory, capture=False)
 
 
-def read_verified_sbom(env, api, directory):
+def read_verified_sbom(env, api, directory, *, events=("issues",), workflow_path=WORKFLOW_PATH):
     """Capture exactly the verified bytes without reopening the downloaded file.
 
     This verifies transport integrity only. Its caller must separately establish
     trusted validation, workflow authorization and a durable publication fence.
     """
-    return _receive(env, api, directory, capture=True)
+    return _receive(env, api, directory, capture=True, events=events, workflow_path=workflow_path)
 
 
 def main():

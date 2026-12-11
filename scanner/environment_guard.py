@@ -18,7 +18,7 @@ ENVIRONMENT = "catalog-publisher"
 WORKFLOW = ".github/workflows/issue-scan-staging.yml"
 
 
-def verify_context(env):
+def verify_context(env, *, workflow=WORKFLOW):
     sha = env.get("WORKFLOW_SHA")
     if (env.get("GITHUB_REPOSITORY") != REPOSITORY
             or env.get("GITHUB_REF") != "refs/heads/main"
@@ -26,7 +26,7 @@ def verify_context(env):
             or env.get("GITHUB_RUN_ATTEMPT") != "1"
             or not isinstance(sha, str) or not COMMIT.fullmatch(sha)
             or env.get("GITHUB_SHA") != sha
-            or env.get("WORKFLOW_REF") != REPOSITORY + "/" + WORKFLOW + "@refs/heads/main"):
+            or env.get("WORKFLOW_REF") != REPOSITORY + "/" + workflow + "@refs/heads/main"):
         raise ScanError("Expected first-attempt protected main workflow context")
 
 
@@ -52,12 +52,45 @@ def verify_environment(api):
     return env["id"], policy["id"]
 
 
+def _branch_rules(api, branch):
+    rules = []
+    for page in range(1, 12):
+        response = api.json("/rules/branches/{}?per_page=100&page={}".format(branch, page))
+        if type(response) is not list or len(response) > 100:
+            raise ScanError("Invalid branch rules response")
+        for rule in response:
+            if (type(rule) is not dict or type(rule.get("type")) is not str
+                    or type(rule.get("ruleset_id")) is not int or rule["ruleset_id"] <= 0):
+                raise ScanError("Invalid branch rule")
+        rules.extend(response)
+        if len(response) < 100:
+            return rules
+    raise ScanError("Branch rules exceed inspection limit")
+
+
+def verify_branch_rules(api):
+    """Check observable active rules; cannot inspect effective bypass rights."""
+    main = _branch_rules(api, "main")
+    protected_pr = any(rule["type"] == "pull_request"
+                       and type(rule.get("parameters")) is dict
+                       and type(rule["parameters"].get("required_approving_review_count")) is int
+                       and rule["parameters"]["required_approving_review_count"] >= 1 for rule in main)
+    if not protected_pr or not {"deletion", "non_fast_forward"} <= {r["type"] for r in main}:
+        raise ScanError("Main requires reviewed PRs and deletion/rewind rules")
+    data = _branch_rules(api, "catalog-data")
+    deletion = {r["ruleset_id"] for r in data if r["type"] == "deletion"}
+    rewind = {r["ruleset_id"] for r in data if r["type"] == "non_fast_forward"}
+    if not deletion.intersection(rewind):
+        raise ScanError("Catalog requires a common deletion/rewind ruleset")
+
+
 def main():
     try:
         verify_context(os.environ)
         api = GitHub(REPOSITORY, os.environ.get("GH_TOKEN"))
         verify_environment(api)
-        print("Environment policy checked; independent administrative approval is still required.")
+        verify_branch_rules(api)
+        print("Environment and observable rules checked; independent administrative approval is still required.")
     except (ScanError, OSError, ValueError, TypeError, KeyError) as exc:
         print(str(exc) if isinstance(exc, ScanError) else "Environment policy check failed", file=sys.stderr)
         return 1

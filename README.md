@@ -6,16 +6,18 @@ Ein öffentlicher, wiederverwendbarer Katalog von CycloneDX-1.7-JSON-Software-St
 
 Der Katalog soll Image-SBOMs eindeutig einem Image zuordnen: über Registry, Repository, den Digest des plattformspezifischen Manifests und die Plattform. So können Projekte vorhandene SBOMs wiederverwenden, statt sie für dasselbe Image erneut zu erzeugen.
 
-Ein öffentlicher Scanner soll künftig Aufträge entgegennehmen und fehlende SBOMs erstellen. Bei Multi-Arch-Images ist zusätzlich eine SBOM für ARM64 vorgesehen, sofern diese Plattform verfügbar ist.
+Ein öffentlicher Scanner verarbeitet freigegebene Image-Aufträge. Bei Multi-Arch-Images kann er zusätzlich eine SBOM für ARM64 erstellen, sofern eine geeignete Variante verfügbar ist.
 
 Die SBOMs sollen auch in privaten Kundenprojekten genutzt werden können, um daraus SBOMs für private Deployments zusammenzustellen. Kundenspezifische Deployment-SBOMs und Secrets gehören nicht in dieses öffentliche Repository.
 
 ## Status
 
-Ein lokaler Scanner-Kern kann eine einzelne Image-SBOM erzeugen und prüfen.
-Ein Issue-Workflow für isolierte Testläufe liegt ebenfalls vor; er veröffentlicht
-noch nichts und ist keine produktive Auftragsverarbeitung. Ein lokal erzeugtes
-Ergebnis ist **kein** Katalogeintrag und kein erfolgreicher öffentlicher Auftrag.
+Der Scanner-Kern und `.github/workflows/image-scan.yml` verbinden Issue-Annahme,
+persistente Claims, Scans, Bundleprüfung und Katalog-Publikation. Der Workflow
+ist erst nach Merge und administrativer Einrichtung und Prüfung der unten
+beschriebenen Schutzmaßnahmen einsatzbereit; eine produktive End-to-End-Prüfung
+hat nicht stattgefunden. Der separate manuelle Testworkflow veröffentlicht
+nichts. Ein lokales Ergebnis ist **kein** Katalogeintrag.
 
 ## Lokaler Scan-Kern
 
@@ -75,10 +77,12 @@ ersetzt und dürfen nur nach erfolgreichem Action-Abschluss verwendet werden.
 Die Action veröffentlicht keinen Katalogeintrag. Fehlgeschlagene Scans werden
 nach einer und zwei Minuten erneut versucht; nach drei Fehlschlägen schlägt die
 Action sichtbar fehl. Eine abgebrochene Action setzt diese Versuche nicht fort.
+Der Issue-Workflow deaktiviert die lokalen Wiederholungen und verwendet
+stattdessen persistente Versuche in neuen Workflow-Runs.
 
 ## Issue-Aufträge
 
-Ein Issue soll künftig direkt den Scan auslösen; die separate Auftraggeber-App
+Ein Issue kann direkt den Scan auslösen; die separate Auftraggeber-App
 benötigt dafür kein `contents: write`. Als verbindliche Schnittstelle akzeptiert
 `python3 -m scanner.request` auf stdin ausschließlich ein JSON-Objekt mit
 `registry`, `repository`, `manifest-digest`, `platform` und optional
@@ -88,8 +92,11 @@ gibt nur den validierten Auftrag aus. Diese Validierung ist vor der
 Veröffentlichung eines Issues erforderlich: Ein öffentliches Issue zeigt
 seinen Inhalt bereits vor einer serverseitigen Prüfung. Es darf keine
 Kundenidentitäten, PR-Bezüge, Tags oder Secrets enthalten.
+Ein bestimmter Issue-Titel wird vom automatischen Intake derzeit nicht
+erzwungen; auch der Titel muss deshalb von der Auftraggeber-App vor dem
+öffentlichen POST auf unbedenklichen Inhalt begrenzt werden.
 
-Für den späteren Workflow kann `python3 -m scanner.issue` ein
+`python3 -m scanner.issue` prüft ein
 `issues.opened`-Ereignis anhand der konfigurierten numerischen
 `SCANNER_REQUESTER_BOT_ID` prüfen. Ohne korrekt konfigurierte Bot-ID oder bei
 anderem Sender/Autor wird es abgelehnt. Die Prüfung nach Erstellung ersetzt
@@ -113,7 +120,7 @@ des Ereignisses muss der Aufrufer sicherstellen. Das interne Format ist
 Version 3; ältere Versuchsdaten werden nicht automatisch migriert und
 fail-closed abgewiesen.
 
-`scanner.git_store` enthält einen vorbereitenden Daten-Branch-Speicher mit
+`scanner.git_store` enthält einen Daten-Branch-Speicher mit
 GitHub.com-API-Adapter. Er kann Issue-Status per erwarteter Commit-ID
 konflikterkennend schreiben und Scan-Status und SBOM in einem Commit ablegen.
 `scanner.intake.persist_opening` verwendet diesen Speicher für idempotente
@@ -122,9 +129,9 @@ Recovery, manueller Neustart und getrennte Index-/ARM-Status können ebenfalls
 gegen den erwarteten Head gespeichert werden. Die Index-Mutation prüft ihre
 Herkunft und die Zugehörigkeit eines ARM-Digests nicht selbst. Neben Tests mit
 GitHub-/HTTP-Nachbildung wurden Adapter und Speicher einmal gegen GitHub auf
-einem temporären Test-Branch getestet (siehe unten). Ein produktiver Workflow,
-Recovery-Auslöser und betriebliche Einrichtung fehlen. Auch die gespeicherte
-Statusdatei ist deshalb noch keine produktive Warteschlange.
+einem temporären Test-Branch getestet (siehe unten). Der Issue-Workflow
+verwendet den Git-Push-Adapter; der gesamte produktive Ablauf und die
+betriebliche Einrichtung wurden noch nicht auf GitHub geprüft.
 
 ### Nicht publizierender Workflow
 
@@ -216,26 +223,21 @@ Ein grüner Testlauf bedeutet **nur Scan und Artefaktprüfung**, keinen
 Katalog-/Status-Erfolg. Kein Publisher, Datenbranch, Issue-Kommentar oder
 dauerhafter Auftragsstatus wird geschrieben. Der Test autorisiert keinen
 Commit für die Produktion und ersetzt weder Branchschutz noch eine
-unabhängige Herkunftsfreigabe. Die produktive Publisher-Sperre bleibt bestehen.
+unabhängige Herkunftsfreigabe oder die Schutzvoraussetzungen des Issue-Workflows.
 Dieser manuelle Gesamtworkflow wurde lokal mit Fake-API-/Bundle-Tests geprüft,
 aber noch nicht auf GitHub ausgeführt.
 
 ## Noch offen
 
-Produktiver Issue-Workflow, dauerhafte Veröffentlichung, Deduplizierung,
-dauerhafte Wiederholungen nach Laufabbrüchen, Statusverwaltung und automatische zusätzliche ARM64-Scans sind
-noch nicht implementiert. Diese Funktionen dürfen nicht aus einem erfolgreichen
-lokalen Scan abgeleitet werden. Der Publisher muss getrennt vom Scanlauf
-arbeiten und Ergebnisse an den vertrauenswürdigen Scanlauf binden.
+Ein erfolgreicher lokaler Scan belegt weder eine öffentliche Veröffentlichung
+noch den produktiven Betrieb von Recovery, Status oder zusätzlichen ARM64-Scans.
 Schutz von `main` und der Workflow-/Scanner-Konfiguration sowie der
 Publisher-Schreibweg müssen vor einer produktiven Aktivierung eingerichtet
-und überprüft werden. Ein zukünftiger Katalogschlüssel muss Registry,
-Repository, vollständigen plattformbezogenen Manifest-Digest und Plattform
-enthalten.
+und unabhängig überprüft werden.
 
 ## Schutz und Veröffentlichung
 
-Der separate Daten-Branch `catalog-data` ist beschlossen, aber noch nicht eingerichtet. Die Auftraggeber-App
+Der separate Daten-Branch `catalog-data` war bei der letzten Prüfung noch nicht eingerichtet. Die Auftraggeber-App
 erhält ausschließlich Issue-Rechte. Der Scan läuft auf einem getrennten,
 frischen Runner ohne Schreibrechte, Publisher-Schlüssel oder Registry-Secrets.
 Eingaben und Index werden erneut geprüft; weder Issue-Inhalt noch ein
@@ -343,27 +345,70 @@ Keiner dieser Ansätze ist hier aktiviert oder bereits betrieblich nachgewiesen.
 Für die weitere Umsetzung wurde **Ansatz 1** gewählt: unabhängige
 administrative Prüfung und laufende Überwachung als Vertrauensannahme. Der
 Publisher soll ausschließlich das Environment `catalog-publisher` auf
-`main` verwenden. Der Staging-Workflow prüft mit `scanner.environment_guard`
+`main` verwenden. Der Staging- und der Issue-Workflow prüfen mit `scanner.environment_guard`
 in einem separaten Read-only-Job, ob das Environment existiert und genau eine
 explizite Branch-Policy `main` ohne Tag- oder weitere Muster enthält. Diese
-Prüfungen sind noch nicht in einen privilegierten Workflow eingebunden und ersetzen weder die unabhängige Prüfung der
-Repository-/Organisationsregeln und Bypässe noch den Schutz des App-Schlüssels.
+Prüfung verlangt zusätzlich aktive PR-Review-, Lösch- und Rewind-Regeln für
+`main` sowie eine aktive gemeinsame Lösch-/Rewind-Regel für `catalog-data`.
+Diese Prüfungen ersetzen weder die unabhängige Prüfung der Repository-/
+Organisationsregeln und Bypässe noch den Schutz des App-Schlüssels.
 Insbesondere sind API-Prüfung, Secret-Freigabe und Push nicht atomar; eine
 nachträgliche oder parallele Regeländerung bleibt ein Betriebsrisiko. Bei
 fehlender Policy oder API-Fehler schlägt die Prüfung fehl. Ein nicht
 eingerichtetes Environment allein ist kein Schutz: GitHub kann beim ersten
 Workflow-Bezug ein Environment automatisch anlegen.
 
+### Administrative Voraussetzungen vor Aktivierung
+
+1. Scanner- und Workflow-Code auf `main` unabhängig prüfen und über geschützte
+   PRs freigeben. Direkte Änderungen oder unkontrollierte Bypässe für `main`,
+   Workflow-Dateien, Scanner-Code, Allowlist und Action-Abhängigkeiten
+   ausschließen. Alle Repository- und Organisationsregeln samt Bypass-Akteuren
+   unabhängig prüfen und laufend überwachen.
+2. `catalog-data` initialisieren und gegen Löschen, Rewinds und nicht
+   autorisierte Änderungen schützen. Ausschließlich der dedizierten
+   Publisher-App den zum normalen Git-Push nötigen Zugriff erlauben; eine
+   etwaige Bypass-Ausnahme auf diese App und diesen Ref beschränken. Die
+   tatsächlich wirksame Kombination aus Regeln und App-Installation vor Betrieb
+   unabhängig prüfen. Signaturpflichten müssen zum unsignierten Git-Push passen.
+3. Das Environment `catalog-publisher` **vorher** mit ausschließlich der
+   Branch-Policy `main` einrichten und den Publisher-App-Key nur dort als
+   `CATALOG_PUBLISHER_APP_PRIVATE_KEY` hinterlegen. `CATALOG_PUBLISHER_APP_ID`
+   muss in diesem Environment verfügbar sein. Keine gleichnamigen schwächer
+   geschützten Secrets oder weiteren erlaubten Refs vorsehen.
+4. Die separate Auftraggeber-App ausschließlich mit benötigtem Issues-Zugriff
+   installieren und ihre numerische **Bot-User-ID**, nicht App- oder
+   Installations-ID, als Repository-Variable `SCANNER_REQUESTER_BOT_ID`
+   setzen. Die Publisher-App benötigt `contents: write` für dieses Repository,
+   keine Issues-Schreibrechte; ihr privater Schlüssel darf nicht außerhalb
+   des geschützten Environments verfügbar sein.
+5. Regel-API-Lesbarkeit, Environment-Freigabe, App-Token, Datenbranch und den
+   vollständigen Ablauf separat unter genehmigten Testbedingungen prüfen.
+   Die Code-Prüfungen erkennen fehlende sichtbare Regeln, beweisen aber weder
+   Bypass-Freiheit noch Secret-Scope oder fortbestehenden Schutz. API-Prüfung,
+   Secret-Freigabe und Push sind nicht atomar. Eine administrative Einrichtung
+   oder produktive Erprobung ist durch diesen Code nicht erfolgt.
+
+Für einen manuellen Neustart wird auf `main` ein neuer `workflow_dispatch` mit
+`kind` (`scans` oder `indexes`), dem vollständigen Schlüssel aus
+`state/state.json` und `confirm=true` ausgelöst. Nur ein authentischer
+menschlicher Dispatch-Absender wird akzeptiert; GitHub muss den Dispatch
+autorisieren. Neustart gilt nur für endgültig fehlgeschlagene Aufgaben. Eine
+Neuauflage einzelner Jobs desselben Runs wird abgewiesen.
+
 Für die dauerhafte Issue-Annahme wiederholt `scanner.intake.persist_opening`
 eindeutig abgelehnte CAS-Konflikte begrenzt nach erneutem Lesen und
 Validieren. Bei unklarem Schreibausgang meldet es nur dann Erfolg, wenn die
 exakte Issue-/Auftragsbindung im erneut gelesenen Zustand dauerhaft vorliegt;
 anderenfalls bleibt der Fehler sichtbar und es erfolgt kein blinder Retry.
+Ein nachweislich vorgerückter, nicht zurücksetzbarer Daten-Head erlaubt ein
+erneutes Lesen und Planen, weil ein noch laufender CAS auf den alten Head nicht
+mehr gewinnen kann.
 Die Übergabe `scanner.staging_handoff.read_verified_sbom` liefert die im
 selben geöffneten Dateideskriptor gehashten Bytes, ohne die Datei für eine
-spätere Verarbeitung erneut zu öffnen. Beide Bausteine sind noch nicht als
-produktiver Intake-/Publisher-Workflow verdrahtet; die bestehende
-Publisher-Sperre bleibt unverändert.
+spätere Verarbeitung erneut zu öffnen. Der Issue-Workflow verwendet beide
+Bausteine; der ältere `scanner.publisher` bleibt ausdrücklich gesperrt und
+wird von diesem Workflow nicht verwendet.
 
 Für Recovery wurde ein GitHub-Actions-`schedule` mit mindestens fünf Minuten
 gewählt; GitHub kann Starts verzögern oder auslassen. Die 60/120 Sekunden
@@ -376,25 +421,28 @@ nicht widerrufen. Bei unklarem Schreibausgang wird nur ein bereits
 verschwundener alter Fence als erledigt behandelt, niemals blind erneut
 geschrieben. Die Uhr dient der Fälligkeit, der CAS dem Fencing; GitHub-Uhr,
 geschützter Datenbranch und Verbot von Rewinds bleiben Vertrauensannahmen.
-Der Schedule-Dispatcher und das anschließende erneute Scannen fälliger
-Aufgaben sind **noch nicht verdrahtet**. Diese Helfer erzeugen keinen
-Workflow-Run und keinen produktiven Status.
+Der Schedule startet alle fünf Minuten einen neuen Dispatcher-Run. Dieser
+bearbeitet höchstens eine fällige Aufgabe; weitere Aufgaben warten auf einen
+späteren Run. Weder der Zeitplan noch seine Ausführung wurden produktiv geprüft.
+Ein vorhandener Datenbranch ohne Statusdatei schlägt beim Schedule
+fail-closed fehl; das erste authentifizierte Issue kann den leeren Status
+initialisieren. Eine später fehlende Statusdatei ist kein Nachweis einer
+leeren Warteschlange.
 
 Für die vereinbarte Leseschnittstelle auf `catalog-data` erzeugt `scanner.catalog.sbom_path`
 den Pfad `sboms/<registry>/<repository>/sha256-<vollständiger-digest>/<os>/<arch>.cdx.json`.
-Der Helfer veröffentlicht nichts; das Statusschema bleibt offen.
+Der Helfer allein veröffentlicht nichts. Der interne Status liegt unter
+`state/state.json` auf `catalog-data` und hat Formatversion 3.
 
-Für die Übergabe wird ein einzelner vertrauenswürdiger Workflow mit getrennten
-Jobs bevorzugt: Der Publisher bindet die per Job-Output erhaltene eindeutige
-Artefakt-ID an den erwarteten Repository- und Run-Kontext, prüft die von
-GitHub gelieferten Artefaktmetadaten und den SHA-256-Download-Digest mit
-Fehler bei Abweichung. Er übernimmt die Image-Identität aus dem unabhängig
-validierten Issue, nicht aus ausführbaren Artefaktinhalten, und prüft
-Schema, Manifest-/Plattformbezug und feste Zielpfade erneut. Identität und
-Zuordnung bei Wiederholungen eines Runs müssen vor Aktivierung verifiziert
-werden: Der Publisher darf nur Attempt 1 annehmen; Recovery und manueller
-Neustart erzeugen einen neuen Workflow-Run statt einzelne Jobs erneut
-auszuführen. Der Recovery-Auslöser ist noch nicht implementiert.
+Der Issue-Workflow trennt Scan, Bundleprüfung und Publisher in eigene Jobs.
+Der lesende Prüfjob validiert Schema und Manifest-/Plattformbezug und liefert
+die Rohdatei als Artefakt. Der Publisher bindet dessen ID, Größe und Digest
+über direkte Job-Outputs und GitHub-Metadaten an denselben Run und den
+persistierten Claim. Er hasht und speichert ausschließlich Rohbytes, ohne
+das fremde ZIP oder SBOM-JSON zu parsen. Er akzeptiert nur Attempt 1;
+Recovery und manueller Neustart erzeugen neue Runs. Die Herkunftsbindung
+beruht auf dem geschützten Workflow und den direkten `needs`-Outputs, nicht
+auf einer kryptographischen Job-Attestierung.
 `scanner.artifact` enthält einzelne Prüfungen für Run-, Producer-Job- und
 Artefaktmetadaten sowie den Archiv-Digest, holt jedoch keine GitHub-Daten und
 authentifiziert weder die Herkunft der API-Antworten noch den vertrauenswürdigen
@@ -418,11 +466,11 @@ und einen eindeutigen Namen; der vertrauenswürdige Workflow muss dessen
 Eindeutigkeit garantieren.
 `scanner.provenance` verbindet diese Prüfungen mit einem injizierten
 API-Client und verlangt einen unabhängig vertrauenswürdigen Job-Output.
-Ohne diesen Kontext wird abgewiesen; ein produktiver Provenienz-Adapter und
-die unabhängige Autorisierung des Workflow-Commits fehlen. Insbesondere sind frei übergebene
+Ohne diesen Kontext wird abgewiesen; die unabhängige Autorisierung des
+Workflow-Commits ist eine administrative Vertrauensannahme. Insbesondere sind frei übergebene
 Artefakt-IDs oder selbst behauptete Attestierungen kein Herkunftsnachweis.
 
-`scanner.bundle` prüft im Staging und im nicht aktivierten Publisher-Baustein ein
+`scanner.bundle` prüft im Staging und im lesenden Prüfjob ein
 größenbegrenztes ZIP mit genau `syft.json` und `bom.cdx.json`: Archiv-Digest,
 JSON, Manifest-/Config-Digests, Image- und Plattformidentität sowie
 CycloneDX-Schema. Es führt keinen Bundle-Inhalt aus und veröffentlicht nichts.
@@ -433,28 +481,23 @@ Scan-Job gebunden sein; die Inhaltsprüfung ersetzt diesen Herkunftsnachweis
 nicht. Validierung fremder Daten und etwaige Parser müssen vor der Vergabe von
 Publisher-Schreibrechten isoliert werden.
 
-`scanner.publisher` verbindet die Prüfungen mit dem atomaren Daten-Commit.
+Der separate `scanner.isolated_publisher` verbindet die Prüfungen mit dem
+atomaren Daten-Commit; `scanner.publisher` bleibt dagegen gesperrt.
 Ein gespeicherter Scan-Claim kann an eine GitHub-Run-ID gebunden werden; diese
 ID darf für denselben Scan nach Recovery oder Neustart nicht wiederverwendet
 werden. Run-, Job-, Artefakt- und Freigabe-Referenzen werden zusammen mit dem
 SBOM-Erfolg gespeichert. Sie sind keine eigenständig verifizierbare Signatur.
-Der Baustein hat weder Workflow noch Zugangsdaten: Er verlangt unabhängig
-vertrauenswürdige Provider für die Commit-Freigabe, den Same-Run-Job-Output
-und die authentifizierte GitHub-API. Eine zusätzliche Sperre verhindert
-derzeit jede Veröffentlichung: Die Bundleprüfung ist noch nicht von der
-Umgebung mit Publisher-Schreibrechten isoliert. Die Tests des vollständigen
-Veröffentlichungspfads simulieren diese Isolation; sie beweisen sie nicht.
-Auch die Run-ID beim Claim muss aus dem
-vertrauenswürdigen Workflow-Kontext kommen, nicht aus einem Auftrag oder
-Artefakt. Diese Provider, ihre Schutzvoraussetzungen und die dauerhafte
-Aufbewahrung der Freigaben sind noch nicht integriert oder nachgewiesen.
-Die Freigabeprüfung und der anschließende CAS sind keine gemeinsame
-Transaktion; ein zwischenzeitlicher Widerruf bleibt ein Restrisiko.
+Die Run-ID beim Claim stammt aus dem Workflow-Kontext, nicht aus Auftrag oder
+Artefakt. Der neue Pfad verlangt die unten beschriebenen Environment- und
+Branch-Prüfungen; administrative Schutzannahmen und die Isolation auf GitHub
+sind noch nicht unabhängig oder produktiv nachgewiesen. Die Regelprüfung und
+der anschließende CAS sind keine gemeinsame Transaktion; ein zwischenzeitlicher
+Widerruf bleibt ein Restrisiko.
 
-Für die Isolation ist ein eigener Prüf-Job ohne Publisher-Key auf einem
-frischen, vertrauenswürdigen Runner vorgesehen. Prüf- und Schreibjob dürfen
+Für die Isolation verwendet der Workflow einen Prüf-Job ohne Publisher-Key auf
+einem frischen GitHub-gehosteten Runner. Prüf- und Schreibjob dürfen
 keinen langlebigen Runner, Workspace oder veränderbaren Cache teilen; ein
-Runner-Label allein beweist diese Isolation nicht. Erst danach dürfte ein
+Runner-Label allein beweist diese Isolation nicht. Erst danach darf ein
 anderer, vertrauenswürdiger Job die geprüften SBOM-Bytes zusammen mit einer an
 Run, Claim und Artefakt gebundenen Prüfaussage empfangen und mit Schreibrechten
 ablegen; dieser Job darf das fremde ZIP oder SBOM-JSON nicht erneut parsen.
@@ -484,7 +527,7 @@ abgewiesen. Ein weiterer Test verwendete `GitStore` und `GitHubGitClient`
 mit einem Test-Adapter, der ausschließlich den Daten-Ref auf einen temporären
 Branch umleitete; Initialisierung, Claim, atomarer SBOM-/Status-Commit,
 Readback und die Ablehnung einer Wiederholung gelangen. Das ist kein Test des
-gesperrten Publishers.
+neuen Issue-Workflows oder seines Publishers.
 
 Der Workflow verwendet für den Rohdatei-Transport
 [`upload-artifact` ab v7 und `archive: false`](https://github.com/actions/upload-artifact/tree/cf430e030ddbb5b0abf93d22962f4752f3646cd9)
@@ -500,15 +543,15 @@ Artefakt-ID; Rohdatei-Digest, Länge und API-Metadaten stimmten überein. Das
 Testartefakt läuft nach einem Tag ab. Dieser Test prüfte die Actions, nicht den
 gesamten Issue-Workflow oder eine Publisher-Berechtigung.
 
-Für einen späteren Publisher müssen Artefakt-ID, SBOM-Digest und -Größe direkt
-aus den Outputs des erfolgreichen Prüfjobs desselben ersten Runs kommen.
-Zusätzlich sind authentische Run-/Claim-/Commit-Bindung, unabhängige
-Commit-Freigabe und geschützte Runner und Refs erforderlich; Artefakt-ID und
-Digest allein beweisen weder Producer-Job noch Scanherkunft. Der Empfänger
-müsste die festen Bytes ohne ZIP- oder SBOM-Parsing ablegen und ihren Digest
-vor einer Ausgabe von Schreibrechten vergleichen. Auch diese Skizze ersetzt
-keinen Live-Sicherheitsnachweis. Ein verlorenes oder abgelaufenes Artefakt
-muss sichtbar fehlschlagen und einen neuen Run auslösen.
+Der Issue-Workflow übernimmt Artefakt-ID, SBOM-Digest und -Größe direkt aus
+den Outputs des erfolgreichen Prüfjobs desselben ersten Runs. Zusätzlich sind
+authentische Run-/Claim-/Commit-Bindung, unabhängige Commit-Freigabe und
+geschützte Runner und Refs erforderlich; Artefakt-ID und Digest allein
+beweisen weder Producer-Job noch Scanherkunft. Der Publisher-Job lädt die
+Rohdatei ohne Entpacken, erhält danach das App-Token und prüft vor dem
+Schreiben Größe und Digest. Die Isolation ist kein Live-Sicherheitsnachweis.
+Ein verlorenes oder abgelaufenes Artefakt führt zu einem sichtbaren Fehler und
+einem neuen Versuch nach den Recovery-Regeln.
 
 Weitere bestehende Grenzen sind unabhängig vom Transport: Der Bundle-Helfer
 begrenzt das ZIP auf 161 MiB, das Syft-JSON auf 128 MiB und die SBOM auf
@@ -548,8 +591,8 @@ das Testartefakt läuft nach einem Tag ab. Ein vollständiger produktiver
 Issue-/Recovery-/Publisher-Lauf und eine administrative Schutzprüfung wurden
 nicht durchgeführt.
 
-Ein späterer dauerhafter Status muss Scan- und Index-Zusatzaufgaben getrennt
-führen. Änderungen an Status und Ergebnissen benötigen atomare,
+Der dauerhafte Status führt Scan- und Index-Zusatzaufgaben getrennt.
+Änderungen an Status und Ergebnissen benötigen atomare,
 konflikterkennende Updates; ein Erfolg darf erst nach bestätigter dauerhafter
 Veröffentlichung erscheinen. Wiederaufnahme benötigt persistierte Versuche
 und Fälligkeiten sowie eine überwachte Wiederabstimmung offener Issues.

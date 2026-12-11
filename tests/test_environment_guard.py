@@ -65,6 +65,22 @@ class EnvironmentGuardTests(unittest.TestCase):
         with self.assertRaises(OSError):
             guard.verify_environment(self.api)
 
+    def test_requires_observable_rules_but_does_not_assert_bypass_protection(self):
+        main = [{"type": "pull_request", "ruleset_id": 1,
+                 "parameters": {"required_approving_review_count": 1}},
+                {"type": "deletion", "ruleset_id": 1}, {"type": "non_fast_forward", "ruleset_id": 1}]
+        data = [{"type": "deletion", "ruleset_id": 2}, {"type": "non_fast_forward", "ruleset_id": 2}]
+        self.api.json.side_effect = lambda path: copy.deepcopy(main if "/main?" in path else data)
+        guard.verify_branch_rules(self.api)
+        for bad in ([], main[1:], [dict(main[0], parameters={"required_approving_review_count": 0})] + main[1:]):
+            self.api.json.side_effect = lambda path, bad=bad: copy.deepcopy(bad if "/main?" in path else data)
+            with self.assertRaises(ScanError):
+                guard.verify_branch_rules(self.api)
+        self.api.json.side_effect = lambda path: copy.deepcopy(main if "/main?" in path
+                                                               else [data[0], dict(data[1], ruleset_id=3)])
+        with self.assertRaises(ScanError):
+            guard.verify_branch_rules(self.api)
+
     def test_staging_invokes_guard_without_environment_or_write_permissions(self):
         workflow = (Path(__file__).resolve().parents[1] / guard.WORKFLOW).read_text()
         job = workflow.split("  publisher-environment-preflight:\n", 1)[1].split("  index:\n", 1)[0]

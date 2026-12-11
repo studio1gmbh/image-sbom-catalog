@@ -13,6 +13,10 @@ inputs:
   platform:
     description: linux/amd64 or linux/arm64
     required: true
+  retry:
+    description: Retry transient scan errors within this action
+    default: "true"
+    required: false
 outputs:
   sbom-path:
     description: Local staged CycloneDX 1.7 JSON path, not a published catalog entry
@@ -30,15 +34,22 @@ runs:
         IMAGE_REPOSITORY: ${{ inputs.repository }}
         IMAGE_MANIFEST_DIGEST: ${{ inputs.manifest-digest }}
         IMAGE_PLATFORM: ${{ inputs.platform }}
+        SCAN_RETRY: ${{ inputs.retry }}
       run: |
         set -euo pipefail
         directory="$(mktemp -d "${RUNNER_TEMP:?}/image-sbom.XXXXXXXX")"
+        retry_args=()
+        case "$SCAN_RETRY" in
+          true) retry_args+=(--retry) ;;
+          false) ;;
+          *) echo 'Invalid retry setting' >&2; exit 1 ;;
+        esac
         python3 "$GITHUB_ACTION_PATH/scanner/scan.py" \
           --registry "$IMAGE_REGISTRY" \
           --repository "$IMAGE_REPOSITORY" \
           --manifest-digest "$IMAGE_MANIFEST_DIGEST" \
           --platform "$IMAGE_PLATFORM" \
-          --retry \
+          "${retry_args[@]}" \
           --output "$directory/bom.cdx.json" \
           --syft-output "$directory/syft.json"
         printf 'sbom-path=%s\n' "$directory/bom.cdx.json" >> "$GITHUB_OUTPUT"

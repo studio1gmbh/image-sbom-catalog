@@ -206,6 +206,24 @@ class GitStoreTests(unittest.TestCase):
             self.assertEqual(write.call_count, 3)
         self.assertEqual(self.store.read().state["issues"], {})
 
+    def test_opening_replans_push_error_only_after_head_advances(self):
+        snapshot = self.store.read(allow_missing=True)
+        self.store.write(snapshot.commit, state.new_state(), initialize=True)
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        real_write = self.store.write
+        called = []
+        def race(commit, updated, **kwargs):
+            if not called:
+                called.append(True)
+                real_write(commit, state.new_state())
+                raise git_store.StoreError("unknown push outcome")
+            return real_write(commit, updated, **kwargs)
+        with mock.patch.object(self.store, "write", side_effect=race):
+            snapshot = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertIn("1", snapshot.state["issues"])
+
     def test_opening_unknown_outcome_acknowledged_only_after_readback(self):
         snapshot = self.store.read(allow_missing=True)
         self.store.write(snapshot.commit, state.new_state(), initialize=True)

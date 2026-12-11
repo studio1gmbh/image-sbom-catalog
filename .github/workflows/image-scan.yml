@@ -1,0 +1,374 @@
+name: Image SBOM catalog worker
+
+on:
+  issues:
+    types: [opened]
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: Type of the terminally failed task
+        type: choice
+        options: [scans, indexes]
+        required: true
+      key:
+        description: Full task key from the durable state
+        type: string
+        required: true
+      confirm:
+        description: Restart this failed task
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+  WORKFLOW_REF: ${{ github.workflow_ref }}
+
+jobs:
+  request:
+    if: ${{ github.event_name == 'issues' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      issue_number: ${{ steps.request.outputs.issue_number }}
+      registry: ${{ steps.request.outputs.registry }}
+      repository: ${{ steps.request.outputs.repository }}
+      manifest_digest: ${{ steps.request.outputs.manifest_digest }}
+      platform: ${{ steps.request.outputs.platform }}
+      index_digest: ${{ steps.request.outputs.index_digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCANNER_REQUESTER_BOT_ID: ${{ vars.SCANNER_REQUESTER_BOT_ID }}
+        run: python3 -m scanner.pipeline request
+
+  preflight:
+    if: ${{ always() && (github.event_name == 'schedule' || needs.request.result == 'success' || needs.restart-request.result == 'success') }}
+    needs: [request, restart-request]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check observable protections before accessing the App key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+
+  restart-request:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      kind: ${{ steps.restart.outputs.kind }}
+      key: ${{ steps.restart.outputs.key }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: restart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline restart-request
+
+  dispatch:
+    if: ${{ always() && needs.preflight.result == 'success' && (github.event_name == 'schedule' || needs.request.result == 'success' || needs.restart-request.result == 'success') }}
+    needs: [request, restart-request, preflight]
+    runs-on: ubuntu-24.04
+    environment: catalog-publisher
+    outputs:
+      ready: ${{ steps.claim.outputs.ready }}
+      kind: ${{ steps.claim.outputs.kind }}
+      key: ${{ steps.claim.outputs.key }}
+      task_run: ${{ steps.claim.outputs.task_run }}
+      task_attempt: ${{ steps.claim.outputs.task_attempt }}
+      claim_id: ${{ steps.claim.outputs.claim_id }}
+      registry: ${{ steps.claim.outputs.registry }}
+      repository: ${{ steps.claim.outputs.repository }}
+      manifest_digest: ${{ steps.claim.outputs.manifest_digest }}
+      platform: ${{ steps.claim.outputs.platform }}
+      index_digest: ${{ steps.claim.outputs.index_digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Recheck observable protections
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - id: claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+          SCANNER_REQUESTER_BOT_ID: ${{ vars.SCANNER_REQUESTER_BOT_ID }}
+          REQUEST_RESULT: ${{ needs.request.result }}
+          ISSUE_NUMBER: ${{ needs.request.outputs.issue_number }}
+          ISSUE_REGISTRY: ${{ needs.request.outputs.registry }}
+          ISSUE_REPOSITORY: ${{ needs.request.outputs.repository }}
+          ISSUE_MANIFEST_DIGEST: ${{ needs.request.outputs.manifest_digest }}
+          ISSUE_PLATFORM: ${{ needs.request.outputs.platform }}
+          ISSUE_INDEX_DIGEST: ${{ needs.request.outputs.index_digest }}
+          RESTART_RESULT: ${{ needs.restart-request.result }}
+          RESTART_KIND: ${{ needs.restart-request.outputs.kind }}
+          RESTART_KEY: ${{ needs.restart-request.outputs.key }}
+        run: python3 -m scanner.pipeline dispatch
+
+  primary:
+    needs: dispatch
+    if: ${{ needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - id: scan
+        uses: ./
+        with:
+          registry: ${{ needs.dispatch.outputs.registry }}
+          repository: ${{ needs.dispatch.outputs.repository }}
+          manifest-digest: ${{ needs.dispatch.outputs.manifest_digest }}
+          platform: ${{ needs.dispatch.outputs.platform }}
+          retry: 'false'
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scan-bundle-${{ github.run_id }}
+          path: |
+            ${{ steps.scan.outputs.sbom-path }}
+            ${{ steps.scan.outputs.syft-path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  handoff-validate:
+    needs: [dispatch, primary]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      upload_sha256: ${{ steps.upload.outputs.artifact-digest }}
+      sbom_size: ${{ steps.validate.outputs.sbom_size }}
+      sbom_sha256: ${{ steps.validate.outputs.sbom_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanner
+      - id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER_RESULT: ${{ needs.primary.result }}
+          PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}
+          IMAGE_REGISTRY: ${{ needs.dispatch.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.dispatch.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
+        run: python3 -m scanner.pipeline validate
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ runner.temp }}/validated-sbom/sbom.cdx.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  index:
+    needs: dispatch
+    if: ${{ needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'indexes' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      arm64_digest: ${{ steps.index.outputs.arm64_digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TASK_KIND: ${{ needs.dispatch.outputs.kind }}
+          IMAGE_REGISTRY: ${{ needs.dispatch.outputs.registry }}
+          IMAGE_REPOSITORY: ${{ needs.dispatch.outputs.repository }}
+          IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
+          IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
+          IMAGE_INDEX_DIGEST: ${{ needs.dispatch.outputs.index_digest }}
+        run: python3 -m scanner.pipeline resolve
+
+  publish:
+    needs: [dispatch, primary, handoff-validate]
+    runs-on: ubuntu-24.04
+    environment: catalog-publisher
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TASK_KIND: ${{ needs.dispatch.outputs.kind }}
+      TASK_KEY: ${{ needs.dispatch.outputs.key }}
+      TASK_RUN: ${{ needs.dispatch.outputs.task_run }}
+      TASK_ATTEMPT: ${{ needs.dispatch.outputs.task_attempt }}
+      CLAIM_ID: ${{ needs.dispatch.outputs.claim_id }}
+      IMAGE_REGISTRY: ${{ needs.dispatch.outputs.registry }}
+      IMAGE_REPOSITORY: ${{ needs.dispatch.outputs.repository }}
+      IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
+      IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
+      PRODUCER_RESULT: ${{ needs.primary.result }}
+      PRODUCER_ARTIFACT_ID: ${{ needs.primary.outputs.artifact_id }}
+      VALIDATOR_RESULT: ${{ needs.handoff-validate.result }}
+      VALIDATED_ARTIFACT_ID: ${{ needs.handoff-validate.outputs.artifact_id }}
+      UPLOAD_SHA256: ${{ needs.handoff-validate.outputs.upload_sha256 }}
+      SBOM_SIZE: ${{ needs.handoff-validate.outputs.sbom_size }}
+      SBOM_SHA256: ${{ needs.handoff-validate.outputs.sbom_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check same-run context before downloading raw data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.handoff-validate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/received-sbom
+          skip-decompress: true
+          digest-mismatch: error
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Commit opaque SBOM and fenced status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scanner.pipeline publish
+
+  commit-index:
+    needs: [dispatch, index]
+    runs-on: ubuntu-24.04
+    environment: catalog-publisher
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TASK_KIND: ${{ needs.dispatch.outputs.kind }}
+      TASK_KEY: ${{ needs.dispatch.outputs.key }}
+      TASK_RUN: ${{ needs.dispatch.outputs.task_run }}
+      TASK_ATTEMPT: ${{ needs.dispatch.outputs.task_attempt }}
+      CLAIM_ID: ${{ needs.dispatch.outputs.claim_id }}
+      IMAGE_REGISTRY: ${{ needs.dispatch.outputs.registry }}
+      IMAGE_REPOSITORY: ${{ needs.dispatch.outputs.repository }}
+      IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
+      IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
+      IMAGE_INDEX_DIGEST: ${{ needs.dispatch.outputs.index_digest }}
+      INDEX_RESULT: ${{ needs.index.result }}
+      ARM64_DIGEST: ${{ needs.index.outputs.arm64_digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scanner.pipeline commit-index
+
+  record-failure:
+    if: ${{ always() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && (needs.primary.result == 'failure' || needs.handoff-validate.result == 'failure' || needs.publish.result == 'failure' || needs.index.result == 'failure' || needs.commit-index.result == 'failure') }}
+    needs: [dispatch, primary, handoff-validate, publish, index, commit-index]
+    runs-on: ubuntu-24.04
+    environment: catalog-publisher
+    env:
+      TASK_KIND: ${{ needs.dispatch.outputs.kind }}
+      TASK_KEY: ${{ needs.dispatch.outputs.key }}
+      TASK_RUN: ${{ needs.dispatch.outputs.task_run }}
+      TASK_ATTEMPT: ${{ needs.dispatch.outputs.task_attempt }}
+      CLAIM_ID: ${{ needs.dispatch.outputs.claim_id }}
+      IMAGE_REGISTRY: ${{ needs.dispatch.outputs.registry }}
+      IMAGE_REPOSITORY: ${{ needs.dispatch.outputs.repository }}
+      IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
+      IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
+      PRIMARY_RESULT: ${{ needs.primary.result }}
+      VALIDATOR_RESULT: ${{ needs.handoff-validate.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+      INDEX_RESULT: ${{ needs.index.result }}
+      INDEX_COMMIT_RESULT: ${{ needs.commit-index.result }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scanner.pipeline preflight
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m scanner.pipeline record-failure
+
+  result:
+    if: ${{ always() }}
+    needs: [request, restart-request, preflight, dispatch, primary, handoff-validate, publish, index, commit-index, record-failure]
+    runs-on: ubuntu-24.04
+    env:
+      PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+      DISPATCH_RESULT: ${{ needs.dispatch.result }}
+      READY: ${{ needs.dispatch.outputs.ready }}
+      TASK_KIND: ${{ needs.dispatch.outputs.kind }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+      INDEX_COMMIT_RESULT: ${{ needs.commit-index.result }}
+    steps:
+      - run: |
+          echo 'This run processes at most one catalog task; its result is not the aggregate issue status.' >> "$GITHUB_STEP_SUMMARY"
+          test "$PREFLIGHT_RESULT" = success && test "$DISPATCH_RESULT" = success
+          if test "$READY" = false; then
+            echo 'No task was ready; no publication is implied.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if test "$TASK_KIND" = scans; then
+            test "$PUBLISH_RESULT" = success
+          elif test "$TASK_KIND" = indexes; then
+            test "$INDEX_COMMIT_RESULT" = success
+          else
+            exit 1
+          fi

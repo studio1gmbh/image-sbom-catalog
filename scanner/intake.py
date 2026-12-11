@@ -59,4 +59,7 @@ def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=3):
             if (reconciled == current.state
                     and current.state["issues"].get(issue_ref) == request_id):
                 return current
+            if current.commit != snapshot.commit and attempt < max_conflicts:
+                # The old-head CAS cannot still win after an immutable forward update.
+                continue
             raise StoreError("Opening outcome unknown; binding not confirmed") from original

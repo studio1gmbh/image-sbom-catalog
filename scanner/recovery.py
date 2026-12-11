@@ -73,6 +73,9 @@ def recover_expired_claims(store, now, *, max_items=100, max_conflicts=3):
                     snapshot = current
                     superseded += 1
                     break
+                if current.commit != snapshot.commit and attempt < max_conflicts:
+                    snapshot = current
+                    continue
                 raise StoreError("Recovery outcome unknown; original claim remains") from original
     return RecoveryReport(snapshot, recovered, superseded)
 
