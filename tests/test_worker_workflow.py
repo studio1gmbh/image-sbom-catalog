@@ -40,6 +40,19 @@ def need(result="success", **outputs):
 
 
 class WorkerWorkflowTests(unittest.TestCase):
+    def test_manual_drain_uses_verified_dispatch_and_serialized_claim_job(self):
+        self.assertIn("options: [drain, scans, indexes]", WORKFLOW)
+        self.assertIn("default: drain", WORKFLOW)
+        self.assertIn("run: python3 -m scanner.pipeline restart-request", JOBS["restart-request"])
+        self.assertIn("RESTART_KIND: ${{ needs.restart-request.outputs.kind }}", JOBS["dispatch"])
+        self.assertIn("RESTART_KEY: ${{ needs.restart-request.outputs.key }}", JOBS["dispatch"])
+        self.assertIn("environment: catalog-publisher", JOBS["dispatch"])
+        self.assertIn("environment: catalog-publisher", JOBS["publish"])
+        needs = {"restart-request": need("success"), "preflight": need()}
+        self.assertTrue(condition("dispatch", "workflow_dispatch", needs))
+        needs["restart-request"] = need("failure")
+        self.assertFalse(condition("dispatch", "workflow_dispatch", needs))
+
     def test_catalog_writers_share_bounded_queue_without_serializing_scans(self):
         writers = ("dispatch", "publish", "commit-index", "record-failure", "reserve-issue")
         groups = set()

@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest import mock
 
-from scanner import git_store, pipeline, state
+from scanner import git_store, intake, pipeline, state
 from scanner.scan import ScanError
 from test_git_store import FakeGitHub
 from test_intake import ALLOWLIST, EVENT, REQUEST
@@ -122,6 +122,76 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(result.state["scans"][output["key"]]["status"], "pending")
 
+    def test_manual_drain_request_requires_authenticated_human_and_unambiguous_inputs(self):
+        body = {"sender": {"id": 55, "type": "User"},
+                "inputs": {"kind": "drain", "key": "", "confirm": "false"}}
+        self.assertEqual(pipeline.restart_outputs(body, 55), {"kind": "drain", "key": ""})
+        self.assertEqual(pipeline.restart_outputs(dict(body, inputs={"kind": "drain"}), 55),
+                         {"kind": "drain", "key": ""})
+        for event, actor in (
+            (dict(body, sender={"id": 55, "type": "Bot"}), 55),
+            (body, 56),
+            (dict(body, inputs={"kind": "drain", "key": "a" * 64}), 55),
+            (dict(body, inputs={"kind": "drain", "confirm": "true"}), 55),
+            (dict(body, inputs={"kind": "drain", "extra": "value"}), 55),
+            (dict(body, inputs={"kind": "unknown"}), 55),
+        ):
+            with self.subTest(event=event, actor=actor), self.assertRaises(ScanError):
+                pipeline.restart_outputs(event, actor)
+
+    def test_manual_drain_claims_at_most_one_admitted_task_per_new_run(self):
+        body = dict(REQUEST, **{"index-digest": "sha256:" + "b" * 64})
+        event = dict(EVENT, issue=dict(EVENT["issue"], body=json.dumps(body)))
+        intake.persist_opening(self.store, event, 456, ALLOWLIST, 10)
+        manual = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", RESTART_RESULT="success",
+                      RESTART_KIND="drain", RESTART_KEY="")
+        with mock.patch.object(intake, "persist_opening") as opening, \
+                mock.patch.object(pipeline, "_restart_task") as restart:
+            first = pipeline.run_dispatch(manual, self.api, self.store, ALLOWLIST)
+            self.assertEqual((first["ready"], first["kind"]), ("true", "scans"))
+            with self.assertRaises(ScanError):
+                pipeline.run_dispatch(manual, self.api, self.store, ALLOWLIST)
+            second = pipeline.run_dispatch(dict(manual, GITHUB_RUN_ID="21"), self.api, self.store, ALLOWLIST)
+            self.assertEqual((second["ready"], second["kind"]), ("true", "indexes"))
+            self.assertEqual(pipeline.run_dispatch(dict(manual, GITHUB_RUN_ID="22"),
+                                                   self.api, self.store, ALLOWLIST),
+                             {"ready": "false"})
+            opening.assert_not_called()
+            restart.assert_not_called()
+        current = self.store.read().state
+        self.assertEqual(current["scans"][first["key"]]["run_binding"]["active"], 20)
+        self.assertEqual(current["indexes"][second["key"]]["run_binding"]["active"], 21)
+
+    def test_manual_drain_respects_due_time_and_requires_verified_first_attempt(self):
+        intake.persist_opening(self.store, EVENT, 456, ALLOWLIST, 10)
+        snapshot = self.store.read()
+        key = next(iter(snapshot.state["scans"]))
+        claimed, token = self.store.claim(snapshot.commit, "scans", key, 10, 20, "prior",
+                                          github_run_id=19)
+        self.store.fail(claimed.commit, token, 11)
+        manual = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", RESTART_RESULT="success",
+                      RESTART_KIND="drain", RESTART_KEY="")
+        for change in ({"RESTART_RESULT": "failure"}, {"RESTART_KIND": "drain", "RESTART_KEY": "x"},
+                       {"RESTART_KIND": "unknown"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                       {"GITHUB_REF": "refs/heads/not-main"}):
+            before = self.store.read().commit
+            with self.subTest(change=change), self.assertRaises(ScanError):
+                pipeline.run_dispatch(dict(manual, **change), self.api, self.store, ALLOWLIST)
+            self.assertEqual(self.store.read().commit, before)
+        for check in ("verify_environment", "verify_branch_rules"):
+            before = self.store.read().commit
+            with self.subTest(check=check), \
+                    mock.patch.object(pipeline.environment_guard, check, side_effect=ScanError("unsafe")), \
+                    self.assertRaises(ScanError):
+                pipeline.run_dispatch(manual, self.api, self.store, ALLOWLIST)
+            self.assertEqual(self.store.read().commit, before)
+        self.api.server_time.return_value = 70
+        self.assertEqual(pipeline.run_dispatch(manual, self.api, self.store, ALLOWLIST),
+                         {"ready": "false"})
+        self.api.server_time.return_value = 71
+        output = pipeline.run_dispatch(dict(manual, GITHUB_RUN_ID="21"), self.api, self.store, ALLOWLIST)
+        self.assertEqual((output["ready"], output["key"], output["task_attempt"]), ("true", key, "2"))
+
     def test_confirmed_human_restart_only_resets_selected_terminal_task(self):
         body = {"sender": {"id": 55, "type": "User"}, "inputs": {
             "kind": "scans", "key": "a" * 64, "confirm": "true"}}
@@ -142,6 +212,10 @@ class PipelineTests(unittest.TestCase):
             snap = self.store.fail(self.store.read().commit, token, now + 1)
         self.assertEqual(snap.state["scans"][output["key"]]["status"], "failed")
         self.api.server_time.return_value = 200
+        drain = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="29",
+                     RESTART_RESULT="success", RESTART_KIND="drain", RESTART_KEY="")
+        self.assertEqual(pipeline.run_dispatch(drain, self.api, self.store, ALLOWLIST), {"ready": "false"})
+        self.assertEqual(self.store.read().state["scans"][output["key"]]["status"], "failed")
         restart = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="30",
                        RESTART_RESULT="success", RESTART_KIND="scans", RESTART_KEY=output["key"])
         original_restart = self.store.restart

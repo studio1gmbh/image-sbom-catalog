@@ -363,11 +363,27 @@ Workflow-Bezug ein Environment automatisch anlegen.
    Secret-Freigabe und Push sind nicht atomar. Eine administrative Einrichtung
    oder produktive Erprobung ist durch diesen Code nicht erfolgt.
 
-Für einen manuellen Neustart wird auf `main` ein neuer `workflow_dispatch` mit
-`kind` (`scans` oder `indexes`), dem vollständigen Schlüssel aus
-`state/state.json` und `confirm=true` ausgelöst. Nur ein authentischer
-menschlicher Dispatch-Absender wird akzeptiert; GitHub muss den Dispatch
-autorisieren. Neustart gilt nur für endgültig fehlgeschlagene Aufgaben. Eine
+Für einen manuellen Worker-Start in **Actions → Image SBOM catalog worker →
+Run workflow** den Branch `main` und `kind=drain` wählen; `key` leer und
+`confirm` ausgeschaltet lassen. Alternativ:
+
+```sh
+gh workflow run image-scan.yml --ref main -f kind=drain
+```
+
+Jeder neue Lauf beansprucht wie der Schedule höchstens eine bereits dauerhaft
+angenommene, fällige Pending-Aufgabe; für weitere Aufgaben sind weitere neue
+Läufe nötig. Er kann abgelaufene Claims wiederherstellen, umgeht aber weder
+Retry-Fristen noch aktive Leases, Allowlist, Schutzprüfungen oder die
+begrenzte Writer-Queue. Ein erfolgreicher No-Work-Lauf belegt nicht, dass die
+gesamte Warteschlange abgeschlossen ist. Nicht angenommene Opening-Ereignisse
+werden dadurch nicht wiederhergestellt.
+
+Für einen gezielten manuellen Neustart wird auf `main` ein neuer
+`workflow_dispatch` mit `kind` (`scans` oder `indexes`), dem vollständigen
+Schlüssel aus `state/state.json` und `confirm=true` ausgelöst. Das gilt nur für
+endgültig fehlgeschlagene Aufgaben. Für beide Varianten muss GitHub den
+Dispatch autorisieren und der authentische Absender ein Mensch sein. Eine
 Neuauflage einzelner Jobs desselben Runs wird abgewiesen.
 
 ### Abschluss von Auftrags-Issues
