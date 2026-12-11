@@ -1,0 +1,150 @@
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+
+WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/image-scan.yml").read_text()
+JOBS = {
+    match.group(1): match.group(2)
+    for match in re.finditer(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", WORKFLOW, re.M | re.S)
+}
+
+
+def condition(job, event, needs, cancelled=False):
+    match = re.search(r"^    if: \$\{\{ (.+) \}\}$", JOBS[job], re.M)
+    if not match:
+        raise AssertionError(f"{job} has no explicit job condition")
+    expression = match.group(1)
+    if job not in ("request", "restart-request"):
+        # A status function is necessary to override GitHub's implicit success().
+        if not re.search(r"\b(?:always|cancelled|success|failure)\(\)", expression):
+            raise AssertionError(f"{job} inherits implicit success()")
+    expression = re.sub(
+        r"needs\.([\w-]+)\.(result|outputs\.[\w-]+)",
+        lambda m: repr(needs.get(m.group(1), {}).get(m.group(2), "")),
+        expression,
+    )
+    expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("!cancelled()", str(not cancelled)).replace("always()", "True")
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    if re.search(r"[^a-zA-Z0-9_' .!=()\-]", expression):
+        raise AssertionError("Unexpected expression syntax: " + expression)
+    return bool(eval(expression, {"__builtins__": {}}, {}))
+
+
+def need(result="success", **outputs):
+    return {"result": result, **{"outputs." + key: value for key, value in outputs.items()}}
+
+
+class WorkerWorkflowTests(unittest.TestCase):
+    def test_issue_schedule_and_dispatch_run_both_task_branches(self):
+        for event in ("issues", "schedule", "workflow_dispatch"):
+            for kind in ("scans", "indexes"):
+                with self.subTest(event=event, kind=kind):
+                    needs = {
+                        "request": need("success" if event == "issues" else "skipped"),
+                        "restart-request": need("success" if event == "workflow_dispatch" else "skipped"),
+                    }
+                    self.assertTrue(condition("preflight", event, needs))
+                    needs["preflight"] = need()
+                    self.assertTrue(condition("dispatch", event, needs))
+                    needs["dispatch"] = need(ready="true", kind=kind)
+                    self.assertEqual(condition("primary", event, needs), kind == "scans")
+                    self.assertEqual(condition("index", event, needs), kind == "indexes")
+                    needs["primary"] = need("success" if kind == "scans" else "skipped", artifact_id="42")
+                    needs["index"] = need("success" if kind == "indexes" else "skipped")
+                    self.assertEqual(condition("handoff-validate", event, needs), kind == "scans")
+                    needs["handoff-validate"] = need("success" if kind == "scans" else "skipped",
+                                                     artifact_id="43", upload_sha256="hash",
+                                                     sbom_size="1", sbom_sha256="hash")
+                    self.assertEqual(condition("publish", event, needs), kind == "scans")
+                    self.assertEqual(condition("commit-index", event, needs), kind == "indexes")
+                    self.assertFalse(condition("record-failure", event, needs))
+
+    def test_failed_inputs_and_no_work_never_enter_worker_or_write_paths(self):
+        for event, failed in (("issues", "request"), ("workflow_dispatch", "restart-request")):
+            needs = {failed: need("failure")}
+            self.assertFalse(condition("preflight", event, needs))
+            needs["preflight"] = need("skipped")
+            self.assertFalse(condition("dispatch", event, needs))
+        for dispatch in (need("failure", ready="true", kind="scans"),
+                         need(ready="false", kind="scans"), need(ready="true", kind="unknown")):
+            needs = {"dispatch": dispatch, "primary": need(artifact_id="42"), "index": need(),
+                     "handoff-validate": need(artifact_id="43", upload_sha256="h",
+                                              sbom_size="1", sbom_sha256="h")}
+            for job in ("primary", "handoff-validate", "publish", "index", "commit-index", "record-failure"):
+                with self.subTest(job=job, dispatch=dispatch):
+                    self.assertFalse(condition(job, "schedule", needs))
+
+    def test_failure_and_cancellation_guards(self):
+        for kind, stages in (("scans", ("primary", "handoff-validate", "publish")),
+                             ("indexes", ("index", "commit-index"))):
+            for stage in stages:
+                needs = {"dispatch": need(ready="true", kind=kind), stage: need("failure")}
+                with self.subTest(kind=kind, stage=stage):
+                    self.assertTrue(condition("record-failure", "schedule", needs))
+                    self.assertFalse(condition("record-failure", "schedule", needs, cancelled=True))
+            needs = {"dispatch": need(ready="true", kind=kind), stages[0]: need("cancelled")}
+            self.assertFalse(condition("record-failure", "schedule", needs))
+        needs = {"request": need(), "preflight": need(), "dispatch": need(ready="true", kind="scans"),
+                 "primary": need(artifact_id="42"),
+                 "handoff-validate": need(artifact_id="43", upload_sha256="h", sbom_size="1", sbom_sha256="h"),
+                 "index": need()}
+        for job in ("preflight", "dispatch", "primary", "handoff-validate", "publish", "index", "commit-index"):
+            self.assertFalse(condition(job, "issues", needs, cancelled=True), job)
+        needs["primary"] = need("failure", artifact_id="42")
+        self.assertFalse(condition("handoff-validate", "issues", needs))
+        self.assertFalse(condition("publish", "issues", needs))
+        needs["primary"] = need(artifact_id="42")
+        needs["handoff-validate"]["result"] = "failure"
+        self.assertFalse(condition("publish", "issues", needs))
+        needs["handoff-validate"]["result"] = "success"
+        needs["index"] = need("failure")
+        self.assertFalse(condition("record-failure", "issues", needs))
+        needs["dispatch"] = need(ready="true", kind="indexes")
+        needs["index"] = need("failure")
+        self.assertFalse(condition("commit-index", "schedule", needs))
+
+    def test_missing_artifact_outputs_fail_closed(self):
+        needs = {"dispatch": need(ready="true", kind="scans"), "primary": need(artifact_id="42"),
+                 "handoff-validate": need(artifact_id="43", upload_sha256="h",
+                                          sbom_size="1", sbom_sha256="h")}
+        needs["primary"]["outputs.artifact_id"] = ""
+        self.assertFalse(condition("handoff-validate", "issues", needs))
+        self.assertFalse(condition("publish", "issues", needs))
+        needs["primary"]["outputs.artifact_id"] = "42"
+        for name in ("artifact_id", "upload_sha256", "sbom_size", "sbom_sha256"):
+            original = needs["handoff-validate"]["outputs." + name]
+            needs["handoff-validate"]["outputs." + name] = ""
+            self.assertFalse(condition("publish", "issues", needs), name)
+            needs["handoff-validate"]["outputs." + name] = original
+
+    def test_result_script_fails_closed_even_when_no_task_is_ready(self):
+        script = JOBS["result"].split("      - run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
+        base = {"PREFLIGHT_RESULT": "success", "DISPATCH_RESULT": "success", "READY": "false",
+                "TASK_KIND": "", "PUBLISH_RESULT": "skipped", "INDEX_COMMIT_RESULT": "skipped"}
+        cases = [
+            ({}, True),
+            ({"PREFLIGHT_RESULT": "failure"}, False),
+            ({"DISPATCH_RESULT": "failure"}, False),
+            ({"READY": ""}, False),
+            ({"READY": "unexpected", "TASK_KIND": "scans", "PUBLISH_RESULT": "success"}, False),
+            ({"READY": "true", "TASK_KIND": "scans", "PUBLISH_RESULT": "success"}, True),
+            ({"READY": "true", "TASK_KIND": "indexes", "INDEX_COMMIT_RESULT": "success"}, True),
+            ({"READY": "true", "TASK_KIND": "scans", "PUBLISH_RESULT": "skipped"}, False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            for changes, expected in cases:
+                env = dict(os.environ, **base, GITHUB_STEP_SUMMARY=directory + "/summary")
+                env.update(changes)
+                result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True)
+                with self.subTest(changes=changes):
+                    self.assertEqual(result.returncode == 0, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

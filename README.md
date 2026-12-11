@@ -432,11 +432,25 @@ Der Schedule startet alle fünf Minuten einen neuen Dispatcher-Run. Dieser
 bearbeitet höchstens eine fällige Aufgabe; weitere Aufgaben warten auf einen
 späteren Run. Fällige Scans und Indexauflösungen werden nach Fälligkeit und
 Erstellungszeit gewählt, damit neuere Scans ältere Indexaufgaben nicht
-verdrängen. Weder der Zeitplan noch seine Ausführung wurden produktiv geprüft.
+verdrängen. Ein vollständiger Recovery- und Veröffentlichungsablauf ist noch
+nicht live bestätigt.
 Ein vorhandener Datenbranch ohne Statusdatei schlägt beim Schedule
 fail-closed fehl; das erste authentifizierte Issue kann den leeren Status
 initialisieren. Eine später fehlende Statusdatei ist kein Nachweis einer
 leeren Warteschlange.
+
+Die nachgelagerten Jobs übersteuern GitHubs implizite Skip-Propagation mit
+`!cancelled()` und prüfen ihre direkten Ergebnisse und erforderlichen Outputs.
+Abgebrochene Runs starten keine weiteren Worker- oder Publisher-Jobs;
+verbliebene Claims werden erst nach Lease-Ablauf durch den Schedule behandelt.
+Ein fehlender erforderlicher Output verhindert die Veröffentlichung und
+führt zu einem fehlgeschlagenen Ergebnis; ohne explizit fehlgeschlagenen Job
+bleibt der Claim ebenfalls bis zur Recovery bestehen. Der Index-Output darf
+leer sein, wenn keine passende ARM-Variante gefunden wurde. Der Abschlussjob
+meldet nur einen erfolgreichen No-Work-Run bei erfolgreichem Preflight und
+Dispatcher und dem expliziten Output `ready=false`. Die Job-Semantik und der
+vollständige Ablauf müssen nach Bereitstellung weiterhin unter genehmigten
+GitHub-Livebedingungen geprüft werden.
 
 Für die vereinbarte Leseschnittstelle auf `catalog-data` erzeugt `scanner.catalog.sbom_path`
 den Pfad `sboms/<registry>/<repository>/sha256-<vollständiger-digest>/<os>/<arch>.cdx.json`.

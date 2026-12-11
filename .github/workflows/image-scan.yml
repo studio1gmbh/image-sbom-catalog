@@ -52,7 +52,7 @@ jobs:
         run: python3 -m scanner.pipeline request
 
   preflight:
-    if: ${{ always() && (github.event_name == 'schedule' || needs.request.result == 'success' || needs.restart-request.result == 'success') }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'issues' && needs.request.result == 'success') || (github.event_name == 'workflow_dispatch' && needs.restart-request.result == 'success')) }}
     needs: [request, restart-request]
     runs-on: ubuntu-24.04
     steps:
@@ -82,7 +82,7 @@ jobs:
         run: python3 -m scanner.pipeline restart-request
 
   dispatch:
-    if: ${{ always() && needs.preflight.result == 'success' && (github.event_name == 'schedule' || needs.request.result == 'success' || needs.restart-request.result == 'success') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'issues' && needs.request.result == 'success') || (github.event_name == 'workflow_dispatch' && needs.restart-request.result == 'success')) }}
     needs: [request, restart-request, preflight]
     runs-on: ubuntu-24.04
     environment: catalog-publisher
@@ -132,7 +132,7 @@ jobs:
 
   primary:
     needs: dispatch
-    if: ${{ needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' }}
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' }}
     runs-on: ubuntu-24.04
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -162,6 +162,7 @@ jobs:
 
   handoff-validate:
     needs: [dispatch, primary]
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' && needs.primary.result == 'success' && needs.primary.outputs.artifact_id != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -197,7 +198,7 @@ jobs:
 
   index:
     needs: dispatch
-    if: ${{ needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'indexes' }}
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'indexes' }}
     runs-on: ubuntu-24.04
     outputs:
       arm64_digest: ${{ steps.index.outputs.arm64_digest }}
@@ -219,6 +220,7 @@ jobs:
 
   publish:
     needs: [dispatch, primary, handoff-validate]
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' && needs.primary.result == 'success' && needs.primary.outputs.artifact_id != '' && needs.handoff-validate.result == 'success' && needs.handoff-validate.outputs.artifact_id != '' && needs.handoff-validate.outputs.upload_sha256 != '' && needs.handoff-validate.outputs.sbom_size != '' && needs.handoff-validate.outputs.sbom_sha256 != '' }}
     runs-on: ubuntu-24.04
     environment: catalog-publisher
     permissions:
@@ -270,6 +272,7 @@ jobs:
 
   commit-index:
     needs: [dispatch, index]
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'indexes' && needs.index.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: catalog-publisher
     permissions:
@@ -308,7 +311,7 @@ jobs:
         run: python3 -m scanner.pipeline commit-index
 
   record-failure:
-    if: ${{ always() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && (needs.primary.result == 'failure' || needs.handoff-validate.result == 'failure' || needs.publish.result == 'failure' || needs.index.result == 'failure' || needs.commit-index.result == 'failure') }}
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && ((needs.dispatch.outputs.kind == 'scans' && (needs.primary.result == 'failure' || needs.handoff-validate.result == 'failure' || needs.publish.result == 'failure')) || (needs.dispatch.outputs.kind == 'indexes' && (needs.index.result == 'failure' || needs.commit-index.result == 'failure'))) }}
     needs: [dispatch, primary, handoff-validate, publish, index, commit-index]
     runs-on: ubuntu-24.04
     environment: catalog-publisher
@@ -360,11 +363,13 @@ jobs:
     steps:
       - run: |
           echo 'This run processes at most one catalog task; its result is not the aggregate issue status.' >> "$GITHUB_STEP_SUMMARY"
-          test "$PREFLIGHT_RESULT" = success && test "$DISPATCH_RESULT" = success
+          test "$PREFLIGHT_RESULT" = success
+          test "$DISPATCH_RESULT" = success
           if test "$READY" = false; then
             echo 'No task was ready; no publication is implied.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          test "$READY" = true
           if test "$TASK_KIND" = scans; then
             test "$PUBLISH_RESULT" = success
           elif test "$TASK_KIND" = indexes; then
