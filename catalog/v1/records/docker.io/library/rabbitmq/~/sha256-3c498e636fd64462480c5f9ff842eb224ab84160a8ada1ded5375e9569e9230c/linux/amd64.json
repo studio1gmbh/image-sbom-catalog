@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:3c498e636fd64462480c5f9ff842eb224ab84160a8ada1ded5375e9569e9230c","platform":"linux/amd64","registry":"docker.io","repository":"library/rabbitmq"},"status":"pending","version":1}
+{"identity":{"manifest-digest":"sha256:3c498e636fd64462480c5f9ff842eb224ab84160a8ada1ded5375e9569e9230c","platform":"linux/amd64","registry":"docker.io","repository":"library/rabbitmq"},"status":"running","version":1}
