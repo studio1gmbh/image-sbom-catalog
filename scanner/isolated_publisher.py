@@ -35,7 +35,8 @@ def publish(store, api, env, token, directory, allowlist):
 
     Never call with job outputs loaded from an artifact, event, or user input.
     No ZIP or SBOM parsing is performed in this privileged process.
-    An uncertain write is propagated and must be reconciled, not blindly retried.
+    An uncertain write is retried only after a fresh read confirms that this
+    exact claim remains active; success is returned only after durable readback.
     """
     environment_guard.verify_context(env, workflow=WORKFLOW_PATH)
     if env.get("GITHUB_EVENT_NAME") not in ("issues", "schedule", "workflow_dispatch"):
@@ -89,7 +90,7 @@ def publish(store, api, env, token, directory, allowlist):
         "environment_id": environment_id, "environment_policy_id": policy_id,
         "trust_model": "administrative-environment",
     }
-    for attempt in range(4):
+    for attempt in range(git_store.MAX_CAS_RETRIES + 1):
         try:
             return store.commit_scan_unchecked(snapshot.commit, token, now, sbom, allowlist,
                                                publication=publication)
@@ -100,7 +101,7 @@ def publish(store, api, env, token, directory, allowlist):
                 if (task["status"] == "succeeded" and task.get("publication") == publication
                         and current.sbom == sbom):
                     return current
-                if current.commit == snapshot.commit or attempt == 3:
+                if attempt == git_store.MAX_CAS_RETRIES:
                     raise original
                 state.succeed_with_cas_fence(current.state, token, now)
                 if (task.get("run_binding", {}).get("active") != run_id

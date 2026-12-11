@@ -2,7 +2,7 @@
 
 import json
 
-from scanner.git_store import Conflict, StoreError
+from scanner.git_store import MAX_CAS_RETRIES, Conflict, StoreError
 from scanner.issue import parse_issue_event
 from scanner.plan import plan_requests
 from scanner.scan import ScanError
@@ -28,15 +28,16 @@ def accept_opening(state, event, bot_id, allowlist, now):
     return add_plan(state, plan, now, {str(number): request_id})
 
 
-def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=3):
+def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=MAX_CAS_RETRIES):
     """Record an opening against the observed data-branch head.
 
     Retry known conflicts after rereading and revalidating. An uncertain write is
     acknowledged only when a fresh read proves this exact issue/request binding
-    is durable. Otherwise raise; never retry an uncertain mutation blindly.
+    is durable. If it is absent, retry the same verified opening only after that
+    read, rebuilding the mutation against the observed head.
     The caller must authenticate and preserve the original event until confirmed.
     """
-    if type(max_conflicts) is not int or not 0 <= max_conflicts <= 10:
+    if type(max_conflicts) is not int or not 0 <= max_conflicts <= MAX_CAS_RETRIES:
         raise ScanError("Invalid conflict retry limit")
     for attempt in range(max_conflicts + 1):
         snapshot = store.read(allow_missing=True)
@@ -61,7 +62,8 @@ def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=3):
             if (current.state is not None and reconciled == current.state
                     and current.state["issues"].get(issue_ref) == request_id):
                 return current
-            if current.commit != snapshot.commit and attempt < max_conflicts:
-                # The old-head CAS cannot still win after an immutable forward update.
+            if attempt < max_conflicts:
+                # The same immutable opening is safe to retry after an uncertain write:
+                # the next iteration rereads and replans against the exact current head.
                 continue
             raise StoreError("Opening outcome unknown; binding not confirmed") from original

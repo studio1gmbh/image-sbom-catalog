@@ -100,6 +100,28 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.state["scans"][output["key"]]["status"], "pending")
         self.assertEqual(result.state["scans"][output["key"]]["available_at"], 70)
 
+    def test_unknown_failure_without_mutation_retries_after_exact_claim_readback(self):
+        output = pipeline.run_dispatch(self.env, self.api, self.store, ALLOWLIST)
+        task_env = dict(self.env, TASK_KIND=output["kind"], TASK_KEY=output["key"],
+                        TASK_RUN=output["task_run"], TASK_ATTEMPT=output["task_attempt"],
+                        CLAIM_ID=output["claim_id"], IMAGE_REGISTRY=output["registry"],
+                        IMAGE_REPOSITORY=output["repository"], IMAGE_MANIFEST_DIGEST=output["manifest_digest"],
+                        IMAGE_PLATFORM=output["platform"], PUBLISH_RESULT="failure")
+        original = self.store.fail
+        calls = 0
+
+        def fail_once(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise git_store.StoreError("unknown outcome")
+            return original(*args)
+
+        with mock.patch.object(self.store, "fail", side_effect=fail_once):
+            result = pipeline.record_failure(self.store, self.api, task_env)
+        self.assertEqual(calls, 2)
+        self.assertEqual(result.state["scans"][output["key"]]["status"], "pending")
+
     def test_confirmed_human_restart_only_resets_selected_terminal_task(self):
         body = {"sender": {"id": 55, "type": "User"}, "inputs": {
             "kind": "scans", "key": "a" * 64, "confirm": "true"}}
@@ -173,6 +195,37 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(index_task["status"], "succeeded")
         arm_key = index_task["resolution"]["scan"]
         self.assertEqual(committed.state["scans"][arm_key]["identity"]["platform"], "linux/arm64")
+        self.assertEqual(committed.state["scans"][first["key"]]["status"], "running")
+
+    def test_index_commit_retries_unknown_outcome_with_same_claim(self):
+        body = dict(REQUEST, **{"index-digest": "sha256:" + "b" * 64})
+        event = dict(EVENT, issue=dict(EVENT["issue"], body=json.dumps(body)))
+        output = pipeline.issue_outputs(event, 456, ALLOWLIST)
+        first = pipeline.run_dispatch(dict(self.env, ISSUE_INDEX_DIGEST=output["index_digest"]),
+                                      self.api, self.store, ALLOWLIST)
+        scheduled = dict(ENV, GITHUB_EVENT_NAME="schedule", GITHUB_RUN_ID="21")
+        index = pipeline.run_dispatch(scheduled, self.api, self.store, ALLOWLIST)
+        index_env = dict(scheduled, TASK_KIND=index["kind"], TASK_KEY=index["key"],
+                         TASK_RUN=index["task_run"], TASK_ATTEMPT=index["task_attempt"],
+                         CLAIM_ID=index["claim_id"], IMAGE_REGISTRY=index["registry"],
+                         IMAGE_REPOSITORY=index["repository"], IMAGE_MANIFEST_DIGEST=index["manifest_digest"],
+                         IMAGE_PLATFORM=index["platform"], IMAGE_INDEX_DIGEST=index["index_digest"],
+                         INDEX_RESULT="success", ARM64_DIGEST="sha256:" + "c" * 64)
+        original = self.store.commit_index_unchecked
+        calls = 0
+
+        def fail_once(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise git_store.StoreError("unknown outcome")
+            return original(*args)
+
+        with mock.patch.object(pipeline, "_verify_job"), \
+                mock.patch.object(self.store, "commit_index_unchecked", side_effect=fail_once):
+            committed = pipeline.commit_index(self.store, self.api, index_env)
+        self.assertEqual(calls, 2)
+        self.assertEqual(committed.state["indexes"][index["key"]]["status"], "succeeded")
         self.assertEqual(committed.state["scans"][first["key"]]["status"], "running")
 
 

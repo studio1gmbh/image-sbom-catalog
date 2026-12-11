@@ -417,19 +417,19 @@ des Datenbranchs bleibt unzulässig.
 
 Für die dauerhafte Issue-Annahme wiederholt `scanner.intake.persist_opening`
 eindeutig abgelehnte CAS-Konflikte begrenzt nach erneutem Lesen und
-Validieren. Bei unklarem Schreibausgang meldet es nur dann Erfolg, wenn die
-exakte Issue-/Auftragsbindung im erneut gelesenen Zustand dauerhaft vorliegt;
-anderenfalls bleibt der Fehler sichtbar und es erfolgt kein blinder Retry.
-Ein nachweislich vorgerückter, nicht zurücksetzbarer Daten-Head erlaubt ein
-erneutes Lesen und Planen, weil ein noch laufender CAS auf den alten Head nicht
-mehr gewinnen kann.
-Sind die begrenzten Konfliktversuche erschöpft oder scheitert die Annahme
-vor dem Commit, bleibt der Workflow fehlgeschlagen: Der Schedule kann ein
-nicht persistiertes Eröffnungsereignis nicht aus dem aktuellen Issue-Body
-rekonstruieren. Dafür muss ein neues authentisches Bot-Issue erzeugt werden.
-Auch beim manuellen Neustart wird ein unklarer Schreibausgang anhand des
-gespeicherten Aufgabenstatus geprüft; nur unveränderte Aufgaben dürfen nach
-einem nachweislich vorgerückten Head erneut geplant werden.
+Validieren. Bei unklarem Schreibausgang meldet es Erfolg nur nach Readback der
+exakten dauerhaften Issue-/Auftragsbindung. Fehlt diese, darf dasselbe
+authentifizierte Originalereignis nach erneutem Lesen und Planen begrenzt
+wiederholt werden; ein aktueller Issue-Body wird nie als Ersatz für das
+Originalereignis verwendet. Sind die Versuche erschöpft oder wurde `dispatch`
+vor der Bindung abgebrochen, bleibt der Workflow fehlgeschlagen. Der Schedule
+kann das nicht persistierte Eröffnungsereignis nicht rekonstruieren; erforderlich
+ist ein vertrauenswürdiger Original-Delivery-Datensatz oder ein vom
+Auftraggeber erneut validiertes Bot-Issue.
+Auch beim manuellen Neustart wird ein unklarer Ausgang anhand des
+gespeicherten Aufgabenstatus geprüft: Erfolg erfordert den exakten
+zurückgelesenen Neustart; bleibt dieselbe Aufgabe unverändert, wird nach
+Readback begrenzt erneut versucht. Ein geänderter Fence wird nicht wiederholt.
 Die Übergabe `scanner.staging_handoff.read_verified_sbom` liefert die im
 selben geöffneten Dateideskriptor gehashten Bytes, ohne die Datei für eine
 spätere Verarbeitung erneut zu öffnen. Der Issue-Workflow verwendet beide
@@ -443,9 +443,10 @@ bleiben daher früheste Retry-Zeitpunkte, keine Startgarantie.
 authentifizierten GitHub-HTTPS-`Date`-Header und widerruft ausschließlich
 beobachtete, abgelaufene Claims über den persistierten CAS. Konflikte werden
 begrenzt neu gelesen; ein zwischenzeitlich neuer Claim wird im selben Lauf
-nicht widerrufen. Bei unklarem Schreibausgang wird nur ein bereits
-verschwundener alter Fence als erledigt behandelt, niemals blind erneut
-geschrieben. Die Uhr dient der Fälligkeit, der CAS dem Fencing; GitHub-Uhr,
+nicht widerrufen. Bei unklarem Schreibausgang wird frisch gelesen: Ist der
+exakte alte Fence noch aktiv, wird dessen idempotente Widerrufung begrenzt
+wiederholt; ein verschwundener oder ersetzter Fence wird nicht erneut
+widerrufen. Die Uhr dient der Fälligkeit, der CAS dem Fencing; GitHub-Uhr,
 geschützter Datenbranch und Verbot von Rewinds bleiben Vertrauensannahmen.
 Der Schedule startet alle fünf Minuten einen neuen Dispatcher-Run. Dieser
 bearbeitet höchstens eine fällige Aufgabe; weitere Aufgaben warten auf einen
@@ -460,11 +461,21 @@ leeren Warteschlange.
 
 Die nachgelagerten Jobs übersteuern GitHubs implizite Skip-Propagation mit
 `!cancelled()` und prüfen ihre direkten Ergebnisse und erforderlichen Outputs.
-Abgebrochene Runs starten keine weiteren Worker- oder Publisher-Jobs;
-verbliebene Claims werden erst nach Lease-Ablauf durch den Schedule behandelt.
-Ein fehlender erforderlicher Output verhindert die Veröffentlichung und
-führt zu einem fehlgeschlagenen Ergebnis; ohne explizit fehlgeschlagenen Job
-bleibt der Claim ebenfalls bis zur Recovery bestehen. Der Index-Output darf
+Der `result`-Job läuft mit `always()` und prüft `publish`, `commit-index`,
+`reserve-issue` sowie die übrigen erforderlichen Ergebnisse; wird einer dieser
+Writer wegen voller Concurrency-Queue abgebrochen, endet der Workflow deshalb
+als fehlgeschlagen. `record-failure` reagiert nur auf fehlgeschlagene, nicht
+auf abgebrochene Jobs. Bei abgebrochenem `publish` oder `commit-index` bleibt
+der Scan-/Index-Claim daher running und wird erst nach Ablauf seiner
+zweistündigen Lease durch einen späteren Schedule-Run wiederhergestellt; die
+60/120-Sekunden-Wiederholungsfrist und die Fünf-Minuten-Schedule sind keine
+Startgarantie. Wird `reserve-issue` abgebrochen, bleibt der Issue-Abschluss
+offen; ein späterer Schedule versucht Reservation und Abstimmung erneut.
+Wird `dispatch` vor der dauerhaften Opening-Bindung abgebrochen, gibt es
+dagegen keinen automatischen State-Recovery-Pfad für dieses Ereignis. Ein
+fehlender erforderlicher Output verhindert die Veröffentlichung und
+führt ebenfalls zu einem fehlgeschlagenen Ergebnis; ohne explizit
+fehlgeschlagenen Job bleibt der Claim bis zur Recovery bestehen. Der Index-Output darf
 leer sein, wenn keine passende ARM-Variante gefunden wurde. Der Abschlussjob
 meldet nur einen erfolgreichen No-Work-Run bei erfolgreichem Preflight und
 Dispatcher und dem expliziten Output `ready=false`. Die Job-Semantik und der
@@ -701,8 +712,27 @@ Der dauerhafte Status führt Scan- und Index-Zusatzaufgaben getrennt.
 konflikterkennende Updates; ein Erfolg darf erst nach bestätigter dauerhafter
 Veröffentlichung erscheinen. Wiederaufnahme benötigt persistierte Versuche
 und Fälligkeiten sowie eine überwachte Wiederabstimmung offener Issues.
-GitHub-Concurrency allein ist keine dauerhafte Warteschlange: wartende Läufe
-können ersetzt oder bei begrenzter Queue verworfen werden.
+Die schreibenden Jobs `dispatch`, `publish`, `commit-index`, `record-failure`
+und `reserve-issue` teilen eine GitHub-Actions-Concurrency-Gruppe mit
+`queue: max`. So werden Intake, Claims, Veröffentlichung, Fehlerstatus und
+Abschluss-Intents nacheinander geschrieben; die Scan- und
+Validierungsjobs bleiben außerhalb der Gruppe und können parallel laufen.
+Der authentifizierte `issues.opened`-Snapshot wird im `dispatch`-Job
+persistiert, bevor dessen abhängige Scan-Jobs starten. Unklare
+Katalog-Git-Mutationsergebnisse werden nach frischem Readback und exakter
+Zustands-/Fence-Prüfung höchstens zehnmal erneut versucht; Erfolg wird erst
+nach bestätigtem Readback gemeldet. Externe GitHub-Issue-Kommentar-POSTs
+werden dagegen nie blind wiederholt: Ein passender Bot-Kommentar wird
+abgeglichen, andernfalls bleibt die manuelle Wiederabstimmung erforderlich.
+
+Das ist keine Garantie für verlustfreie Annahme: `queue: max` hält höchstens
+100 wartende Jobs; weitere Jobs werden abgebrochen, und ein Ereignis kann
+bereits vor dem dauerhaften Intake ausfallen. Für eine verbindliche Annahme
+braucht es einen externen dauerhaften Webhook-Eingang: Original-Payload und
+Delivery-ID authentifizieren, vor der erfolgreichen Webhook-Bestätigung
+dauerhaft in Queue/Outbox speichern und anschließend idempotent in den
+Katalogzustand übernehmen. GitHub-Concurrency allein ist keine dauerhafte
+Warteschlange.
 Eine Recovery darf nicht ungeprüft den aktuellen Body eines zwischenzeitlich
 editierten Issues als ursprünglichen Bot-Auftrag übernehmen: Der validierte
 Ereignis-Snapshot muss dauerhaft und konfliktfrei gebunden werden; für

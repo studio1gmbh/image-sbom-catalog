@@ -101,7 +101,7 @@ def _read_event(env):
 def _restart_task(store, api, run_id, kind, key, allowlist):
     now = api.server_time()
     snapshot = store.read()
-    for attempt in range(4):
+    for attempt in range(git_store.MAX_CAS_RETRIES + 1):
         dispatch._reject_reused_run(snapshot, run_id)
         try:
             task = snapshot.state[kind][key]
@@ -119,7 +119,7 @@ def _restart_task(store, api, run_id, kind, key, allowlist):
                 raise git_store.StoreError("Restart outcome unknown; task unavailable") from exc
             if current_task == expected:
                 return current
-            if current.commit == snapshot.commit or current_task != task or attempt == 3:
+            if current_task != task or attempt == git_store.MAX_CAS_RETRIES:
                 raise original
             snapshot = current
     raise ScanError("Restart reconciliation exhausted")
@@ -216,7 +216,7 @@ def commit_index(store, api, env):
         raise ScanError("Missing index output")
     expected = state.resolve_index_with_cas_fence(snapshot.state, token, now, digest or None)
     resolution = expected["indexes"][token[1]]["resolution"]
-    for attempt in range(4):
+    for attempt in range(git_store.MAX_CAS_RETRIES + 1):
         try:
             return store.commit_index_unchecked(snapshot.commit, token, now, digest or None)
         except git_store.StoreError as original:
@@ -227,7 +227,7 @@ def commit_index(store, api, env):
                     and binding.get("active") is None
                     and binding.get("used", [])[-1:] == [number(env.get("GITHUB_RUN_ID"))]):
                 return current
-            if current.commit == snapshot.commit or attempt == 3:
+            if attempt == git_store.MAX_CAS_RETRIES:
                 raise original
             try:
                 snapshot, _ = _read_claim(store, env, token, now)
@@ -252,7 +252,7 @@ def record_failure(store, api, env):
     now = api.server_time()
     snapshot, _ = _read_claim(store, env, token, now)
     expected = state.fail(snapshot.state, token, now)[token[0]][token[1]]
-    for attempt in range(4):
+    for attempt in range(git_store.MAX_CAS_RETRIES + 1):
         try:
             return store.fail(snapshot.commit, token, now)
         except git_store.StoreError as original:
@@ -260,7 +260,7 @@ def record_failure(store, api, env):
             task = current.state[token[0]][token[1]]
             if task == expected:
                 return current
-            if current.commit == snapshot.commit or attempt == 3:
+            if attempt == git_store.MAX_CAS_RETRIES:
                 raise original
             try:
                 snapshot, _ = _read_claim(store, env, token, now)

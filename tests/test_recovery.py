@@ -136,8 +136,25 @@ class PersistentRecoveryTests(unittest.TestCase):
         before = self.server.calls
         with self.assertRaises(git_store.StoreError):
             recover_expired_claims(self.store, 110)
-        self.assertEqual(self.server.calls, before + 1)
+        self.assertEqual(self.server.calls, before + git_store.MAX_CAS_RETRIES + 1)
         self.assertEqual(self.store.read().commit, retry.commit)
+
+    def test_unknown_outcome_without_mutation_retries_only_the_original_fence(self):
+        original = self.store.recover
+        calls = 0
+
+        def fail_once(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise git_store.StoreError("unknown outcome")
+            return original(*args)
+
+        with mock.patch.object(self.store, "recover", side_effect=fail_once):
+            report = recover_expired_claims(self.store, 30)
+        self.assertEqual(calls, 2)
+        self.assertEqual((report.recovered, report.superseded), (1, 0))
+        self.assertEqual(report.snapshot.state["scans"][self.key]["status"], "pending")
 
     def test_claim_conflicts_bounded_and_invalid_time_rejected(self):
         with mock.patch.object(self.store, "recover", side_effect=git_store.Conflict("race")) as operation:

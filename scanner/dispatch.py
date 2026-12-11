@@ -5,7 +5,7 @@ import secrets
 from dataclasses import dataclass
 
 from scanner import recovery, state
-from scanner.git_store import Conflict, Snapshot, StoreError
+from scanner.git_store import MAX_CAS_RETRIES, Conflict, Snapshot, StoreError
 from scanner.request import parse_request
 from scanner.scan import ScanError
 
@@ -30,17 +30,32 @@ def _reject_reused_run(snapshot, run_id):
         raise ScanError("GitHub run already claimed a task")
 
 
-def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200, max_conflicts=3, preferred=None):
+def _reconcile_attempt(snapshot, run_id, attempted):
+    """Return a claim only when a read proves one of this run's exact fences."""
+    state.validate_state(snapshot.state)
+    for claim_id, (kind, key, identity) in attempted.items():
+        task = snapshot.state[kind].get(key)
+        if (task is not None and task["status"] == "running" and task["claim_id"] == claim_id
+                and task.get("run_binding", {}).get("active") == run_id
+                and task["identity"] == identity):
+            token = [kind, key, task["run"], task["attempt"], claim_id]
+            return Claim(snapshot, token, identity)
+    return None
+
+
+def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200,
+               max_conflicts=MAX_CAS_RETRIES, preferred=None):
     """Recover expired fences and claim one ready task using GitHub server time.
 
     The caller must authorize the workflow context and protect its GitHub App
     credentials; no input or environment is authenticated by this function.
-    A run ID used by any task is never claimed again. An uncertain claim is
-    returned only after a read proves this exact new fence is durable.
+    A run ID used by any task is never claimed again. Each uncertain attempt has
+    a distinct claim ID; a claim is returned only after a read proves one of
+    this run's exact fences is durable.
     """
     if (type(run_id) is not int or run_id <= 0 or type(lease_seconds) is not int
             or not 1 <= lease_seconds <= 86400 or type(max_conflicts) is not int
-            or not 0 <= max_conflicts <= 10):
+            or not 0 <= max_conflicts <= MAX_CAS_RETRIES):
         raise ScanError("Invalid dispatch limits or GitHub run")
     if (preferred is not None and (type(preferred) is not tuple or len(preferred) != 2
                                    or preferred[0] not in ("scans", "indexes")
@@ -50,7 +65,11 @@ def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200, max_conflic
     _reject_reused_run(store.read(), run_id)
     report = recovery.recover_expired_claims(store, now, max_conflicts=max_conflicts)
     snapshot = report.snapshot
+    attempted = {}
     for attempt in range(max_conflicts + 1):
+        reconciled = _reconcile_attempt(snapshot, run_id, attempted)
+        if reconciled is not None:
+            return reconciled
         _reject_reused_run(snapshot, run_id)
         tasks = snapshot.state
         eligible = ((kind, key, task) for kind in ("scans", "indexes")
@@ -65,6 +84,7 @@ def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200, max_conflic
         identity = task["identity"].copy()
         _validate_identity(kind, identity, allowlist)
         claim_id = secrets.token_hex(32)
+        attempted[claim_id] = (kind, key, identity)
         try:
             claimed, token = store.claim(snapshot.commit, kind, key, now, lease_seconds, claim_id,
                                          github_run_id=run_id)
@@ -76,16 +96,12 @@ def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200, max_conflic
         except StoreError as original:
             try:
                 current = store.read()
-                state.validate_state(current.state)
-                task = current.state[kind][key]
-                if (task["status"] == "running" and task["claim_id"] == claim_id
-                        and task.get("run_binding", {}).get("active") == run_id
-                        and task["identity"] == identity):
-                    token = [kind, key, task["run"], task["attempt"], claim_id]
-                    return Claim(current, token, identity)
+                reconciled = _reconcile_attempt(current, run_id, attempted)
+                if reconciled is not None:
+                    return reconciled
             except (StoreError, state.StateError, KeyError, TypeError) as exc:
                 raise StoreError("Claim outcome unknown; reconciliation failed") from exc
-            if current.commit != snapshot.commit and attempt < max_conflicts:
+            if attempt < max_conflicts:
                 snapshot = current
                 continue
             raise StoreError("Claim outcome unknown; exact fence not confirmed") from original

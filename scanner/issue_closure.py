@@ -51,19 +51,42 @@ def verified_result(store, snapshot, issue_ref, allowlist):
     return "\n".join(lines)
 
 
-def reserve(store, run_id, allowlist):
-    """Reserve at most one successful issue; an uncertain CAS never grants a POST."""
-    snapshot = store.read()
-    existing = store.read_closure_intents(snapshot.commit, snapshot.state)
-    for ref in sorted(snapshot.state["issues"], key=int):
-        if ref in existing or state.issue_status(snapshot.state, ref) != "succeeded":
-            continue
-        verified_result(store, snapshot, ref, allowlist)
-        updated = deepcopy(existing)
-        updated[ref] = {"commit": snapshot.commit, "run": run_id}
-        store.write(snapshot.commit, snapshot.state, closure_intents=updated)
-        return ref
-    return ""
+def reserve(store, run_id, allowlist, *, max_conflicts=git_store.MAX_CAS_RETRIES):
+    """Reserve one successful issue, retrying only after fresh durable readback."""
+    if type(run_id) is not int or run_id <= 0:
+        raise ScanError("Invalid issue reservation run")
+    if (type(max_conflicts) is not int
+            or not 0 <= max_conflicts <= git_store.MAX_CAS_RETRIES):
+        raise ScanError("Invalid issue reservation retry limit")
+    for attempt in range(max_conflicts + 1):
+        snapshot = store.read()
+        existing = store.read_closure_intents(snapshot.commit, snapshot.state)
+        for ref in sorted(snapshot.state["issues"], key=int):
+            if ref in existing or state.issue_status(snapshot.state, ref) != "succeeded":
+                continue
+            verified_result(store, snapshot, ref, allowlist)
+            intent = {"commit": snapshot.commit, "run": run_id}
+            updated = deepcopy(existing)
+            updated[ref] = intent
+            try:
+                store.write(snapshot.commit, snapshot.state, closure_intents=updated)
+                return ref
+            except git_store.StoreError as original:
+                try:
+                    current = store.read()
+                    current_intents = store.read_closure_intents(current.commit, current.state)
+                except git_store.StoreError as exc:
+                    raise git_store.StoreError(
+                        "Issue reservation outcome unknown; reconciliation failed"
+                    ) from exc
+                if current_intents.get(ref) == intent:
+                    return ref
+                if attempt == max_conflicts:
+                    raise original
+                break
+        else:
+            return ""
+    raise ScanError("Issue reservation reconciliation exhausted")
 
 
 class IssueAPI(GitHub):
