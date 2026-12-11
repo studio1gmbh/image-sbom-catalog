@@ -6,7 +6,7 @@ from scanner.git_store import Conflict, StoreError
 from scanner.issue import parse_issue_event
 from scanner.plan import plan_requests
 from scanner.scan import ScanError
-from scanner.state import add_plan
+from scanner.state import add_plan, new_state
 
 
 def accept_opening(state, event, bot_id, allowlist, now):
@@ -39,24 +39,26 @@ def persist_opening(store, event, bot_id, allowlist, now, *, max_conflicts=3):
     if type(max_conflicts) is not int or not 0 <= max_conflicts <= 10:
         raise ScanError("Invalid conflict retry limit")
     for attempt in range(max_conflicts + 1):
-        snapshot = store.read()
-        updated = accept_opening(snapshot.state, event, bot_id, allowlist, now)
-        if updated == snapshot.state:
+        snapshot = store.read(allow_missing=True)
+        previous = snapshot.state if snapshot.state is not None else new_state()
+        updated = accept_opening(previous, event, bot_id, allowlist, now)
+        if snapshot.state is not None and updated == previous:
             return snapshot
         issue_ref = str(event["issue"]["number"])
         request_id = updated["issues"][issue_ref]
         try:
-            return store.write(snapshot.commit, updated)
+            return store.write(snapshot.commit, updated, initialize=snapshot.state is None)
         except Conflict:
             if attempt == max_conflicts:
                 raise
         except StoreError as original:
             try:
-                current = store.read()
-                reconciled = accept_opening(current.state, event, bot_id, allowlist, now)
+                current = store.read(allow_missing=True)
+                reconciled = (accept_opening(current.state, event, bot_id, allowlist, now)
+                              if current.state is not None else None)
             except (StoreError, ScanError, ValueError, KeyError, TypeError) as exc:
                 raise StoreError("Opening outcome unknown; reconciliation failed") from exc
-            if (reconciled == current.state
+            if (current.state is not None and reconciled == current.state
                     and current.state["issues"].get(issue_ref) == request_id):
                 return current
             if current.commit != snapshot.commit and attempt < max_conflicts:

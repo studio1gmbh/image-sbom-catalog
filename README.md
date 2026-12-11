@@ -404,6 +404,13 @@ anderenfalls bleibt der Fehler sichtbar und es erfolgt kein blinder Retry.
 Ein nachweislich vorgerückter, nicht zurücksetzbarer Daten-Head erlaubt ein
 erneutes Lesen und Planen, weil ein noch laufender CAS auf den alten Head nicht
 mehr gewinnen kann.
+Sind die begrenzten Konfliktversuche erschöpft oder scheitert die Annahme
+vor dem Commit, bleibt der Workflow fehlgeschlagen: Der Schedule kann ein
+nicht persistiertes Eröffnungsereignis nicht aus dem aktuellen Issue-Body
+rekonstruieren. Dafür muss ein neues authentisches Bot-Issue erzeugt werden.
+Auch beim manuellen Neustart wird ein unklarer Schreibausgang anhand des
+gespeicherten Aufgabenstatus geprüft; nur unveränderte Aufgaben dürfen nach
+einem nachweislich vorgerückten Head erneut geplant werden.
 Die Übergabe `scanner.staging_handoff.read_verified_sbom` liefert die im
 selben geöffneten Dateideskriptor gehashten Bytes, ohne die Datei für eine
 spätere Verarbeitung erneut zu öffnen. Der Issue-Workflow verwendet beide
@@ -423,7 +430,9 @@ geschrieben. Die Uhr dient der Fälligkeit, der CAS dem Fencing; GitHub-Uhr,
 geschützter Datenbranch und Verbot von Rewinds bleiben Vertrauensannahmen.
 Der Schedule startet alle fünf Minuten einen neuen Dispatcher-Run. Dieser
 bearbeitet höchstens eine fällige Aufgabe; weitere Aufgaben warten auf einen
-späteren Run. Weder der Zeitplan noch seine Ausführung wurden produktiv geprüft.
+späteren Run. Fällige Scans und Indexauflösungen werden nach Fälligkeit und
+Erstellungszeit gewählt, damit neuere Scans ältere Indexaufgaben nicht
+verdrängen. Weder der Zeitplan noch seine Ausführung wurden produktiv geprüft.
 Ein vorhandener Datenbranch ohne Statusdatei schlägt beim Schedule
 fail-closed fehl; das erste authentifizierte Issue kann den leeren Status
 initialisieren. Eine später fehlende Statusdatei ist kein Nachweis einer

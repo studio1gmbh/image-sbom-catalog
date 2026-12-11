@@ -100,6 +100,14 @@ class PipelineIntegrationTests(unittest.TestCase):
             with self.assertRaises(ScanError):
                 isolated_publisher.publish(self.store, self.api, self.env, token, directory, ALLOW)
 
+    def test_issue_initializes_an_empty_data_branch_before_claiming(self):
+        self.store = git_store.GitStore(FakeGitHub())
+        claim = pipeline.run_dispatch(self.env, self.api, self.store, ALLOW)
+        snapshot = self.store.read()
+        self.assertEqual(claim["kind"], "scans")
+        self.assertIn("123", snapshot.state["issues"])
+        self.assertEqual(snapshot.state["scans"][claim["key"]]["status"], "running")
+
     def test_corrupted_archive_or_raw_file_cannot_publish(self):
         claim = pipeline.run_dispatch(self.env, self.api, self.store, ALLOW)
         self.env.update(PRODUCER_RESULT="success", PRODUCER_ARTIFACT_ID="11",

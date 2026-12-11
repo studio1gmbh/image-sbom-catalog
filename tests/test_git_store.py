@@ -245,6 +245,38 @@ class GitStoreTests(unittest.TestCase):
         self.assertEqual(persisted.state["issues"]["1"], persisted.state["issues"]["2"])
         self.assertEqual(len(persisted.state["scans"]), 1)
 
+    def test_first_opening_initializes_empty_branch_and_reconciles_unknown_outcome(self):
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        self.server.fail = "timeout"
+        result = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertEqual(result.commit, self.store.read().commit)
+        self.assertIn("1", result.state["issues"])
+        self.assertEqual(self.public_record(result.commit)["status"], "pending")
+        self.assertEqual(self.server.calls, 1)
+
+    def test_concurrent_first_openings_are_merged_after_initialization_race(self):
+        event = {"action": "opened", "sender": {"type": "Bot", "id": 5},
+                 "issue": {"number": 1, "user": {"type": "Bot", "id": 5},
+                           "body": json.dumps(IDENTITY)}}
+        other_event = copy.deepcopy(event)
+        other_event["issue"]["number"] = 2
+        real_write = self.store.write
+        other_store = git_store.GitStore(self.server)
+        raced = []
+
+        def race(commit, updated, **kwargs):
+            if not raced:
+                raced.append(True)
+                intake.persist_opening(other_store, other_event, 5, ALLOW, 10)
+            return real_write(commit, updated, **kwargs)
+
+        with mock.patch.object(self.store, "write", side_effect=race):
+            result = intake.persist_opening(self.store, event, 5, ALLOW, 10)
+        self.assertEqual(result.state["issues"]["1"], result.state["issues"]["2"])
+        self.assertEqual(len(result.state["scans"]), 1)
+
     def test_opening_replans_after_cas_conflict(self):
         snapshot = self.store.read(allow_missing=True)
         self.store.write(snapshot.commit, state.new_state(), initialize=True)

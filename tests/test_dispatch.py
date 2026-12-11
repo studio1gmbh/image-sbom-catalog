@@ -41,6 +41,18 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(second.snapshot.state["indexes"][self.index]["run_binding"]["active"], 21)
         self.assertIsNone(dispatch.claim_next(self.store, self.api, 22, ALLOW))
 
+    def test_older_index_is_not_starved_by_newly_arriving_scans(self):
+        dispatch.claim_next(self.store, self.api, 20, ALLOW)
+        newer = dict(REQUEST, **{"manifest-digest": "sha256:" + "c" * 64})
+        del newer["index-digest"]
+        added = plan.plan_requests([json.dumps(newer)], ALLOW)
+        snapshot = self.store.read()
+        updated = state.add_plan(snapshot.state, added, 11, {"2": next(iter(added["requests"]))})
+        self.store.write(snapshot.commit, updated)
+        self.api.server_time.return_value = 11
+        claim = dispatch.claim_next(self.store, self.api, 21, ALLOW)
+        self.assertEqual(claim.token[0:2], ["indexes", self.index])
+
     def test_expired_claim_is_recovered_before_retry_and_uses_new_run(self):
         first = dispatch.claim_next(self.store, self.api, 20, ALLOW, lease_seconds=20)
         self.api.server_time.return_value = 30

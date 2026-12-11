@@ -53,10 +53,12 @@ def claim_next(store, api, run_id, allowlist, *, lease_seconds=7200, max_conflic
     for attempt in range(max_conflicts + 1):
         _reject_reused_run(snapshot, run_id)
         tasks = snapshot.state
-        selected = next(((kind, key, task) for kind in ("scans", "indexes")
-                         for key, task in sorted(tasks[kind].items())
-                         if (preferred is None or preferred == (kind, key))
-                         and task["status"] == "pending" and task["available_at"] <= now), None)
+        eligible = ((kind, key, task) for kind in ("scans", "indexes")
+                    for key, task in tasks[kind].items()
+                    if (preferred is None or preferred == (kind, key))
+                    and task["status"] == "pending" and task["available_at"] <= now)
+        selected = min(eligible, key=lambda entry: (entry[2]["available_at"], entry[2]["created_at"],
+                                                    entry[0] != "scans", entry[1]), default=None)
         if selected is None:
             return None
         kind, key, task = selected

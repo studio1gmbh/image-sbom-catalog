@@ -98,6 +98,33 @@ def _read_event(env):
     return json.loads(raw, object_pairs_hook=no_duplicate_keys)
 
 
+def _restart_task(store, api, run_id, kind, key, allowlist):
+    now = api.server_time()
+    snapshot = store.read()
+    for attempt in range(4):
+        dispatch._reject_reused_run(snapshot, run_id)
+        try:
+            task = snapshot.state[kind][key]
+            dispatch._validate_identity(kind, task["identity"], allowlist)
+            expected = state.restart(snapshot.state, kind, key, now)[kind][key]
+        except (KeyError, TypeError, state.StateError) as exc:
+            raise ScanError("Unknown or nonfailed restart task") from exc
+        try:
+            return store.restart(snapshot.commit, kind, key, now)
+        except git_store.StoreError as original:
+            current = store.read()
+            try:
+                current_task = current.state[kind][key]
+            except (KeyError, TypeError) as exc:
+                raise git_store.StoreError("Restart outcome unknown; task unavailable") from exc
+            if current_task == expected:
+                return current
+            if current.commit == snapshot.commit or current_task != task or attempt == 3:
+                raise original
+            snapshot = current
+    raise ScanError("Restart reconciliation exhausted")
+
+
 def run_dispatch(env, api, store, allowlist):
     """Persist the verified opening, recover leases, then claim at most one task."""
     _context(env)
@@ -115,14 +142,7 @@ def run_dispatch(env, api, store, allowlist):
         if kind not in ("scans", "indexes") or not isinstance(key, str) or not _KEY.fullmatch(key):
             raise ScanError("Invalid verified restart output")
         run_id = number(env.get("GITHUB_RUN_ID"))
-        snapshot = store.read()
-        dispatch._reject_reused_run(snapshot, run_id)
-        try:
-            identity = snapshot.state[kind][key]["identity"]
-        except (KeyError, TypeError) as exc:
-            raise ScanError("Unknown restart task") from exc
-        dispatch._validate_identity(kind, identity, allowlist)
-        store.restart(snapshot.commit, kind, key, api.server_time())
+        _restart_task(store, api, run_id, kind, key, allowlist)
         preferred = (kind, key)
     claim = dispatch.claim_next(store, api, number(env.get("GITHUB_RUN_ID")), allowlist, preferred=preferred)
     if claim is None:

@@ -122,7 +122,19 @@ class PipelineTests(unittest.TestCase):
         self.api.server_time.return_value = 200
         restart = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="30",
                        RESTART_RESULT="success", RESTART_KIND="scans", RESTART_KEY=output["key"])
-        claimed = pipeline.run_dispatch(restart, self.api, self.store, ALLOWLIST)
+        original_restart = self.store.restart
+
+        def accepted_then_timeout(*args):
+            if operation.call_count == 1:
+                concurrent = self.store.read()
+                self.store.write(concurrent.commit, concurrent.state)
+                raise git_store.StoreError("concurrent update")
+            original_restart(*args)
+            raise git_store.StoreError("unknown outcome")
+
+        with mock.patch.object(self.store, "restart", side_effect=accepted_then_timeout) as operation:
+            claimed = pipeline.run_dispatch(restart, self.api, self.store, ALLOWLIST)
+        self.assertEqual(operation.call_count, 2)
         self.assertEqual((claimed["kind"], claimed["key"], claimed["task_run"]),
                          ("scans", output["key"], "2"))
         with self.assertRaises(ScanError):
