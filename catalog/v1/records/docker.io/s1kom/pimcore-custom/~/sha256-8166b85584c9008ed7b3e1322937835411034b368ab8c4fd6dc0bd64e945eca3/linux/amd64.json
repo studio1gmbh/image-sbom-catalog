@@ -1,1 +1,1 @@
-{"identity":{"manifest-digest":"sha256:8166b85584c9008ed7b3e1322937835411034b368ab8c4fd6dc0bd64e945eca3","platform":"linux/amd64","registry":"docker.io","repository":"s1kom/pimcore-custom"},"status":"pending","version":1}
+{"identity":{"manifest-digest":"sha256:8166b85584c9008ed7b3e1322937835411034b368ab8c4fd6dc0bd64e945eca3","platform":"linux/amd64","registry":"docker.io","repository":"s1kom/pimcore-custom"},"status":"running","version":1}
