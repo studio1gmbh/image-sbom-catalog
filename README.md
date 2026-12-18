@@ -562,15 +562,22 @@ separat unter demselben Identitätspfad mit dem Dateinamen
 `<arch>.dtrack.cdx.json` abgelegt; ihr Erfolgsrecord liegt parallel unter
 `catalog/v1/dtrack-records/` und verwendet dasselbe v1-Erfolgsschema
 `{version,identity,status,sbom:{path,sha256}}`. Bestehende Full-Records
-erhalten keine zusätzlichen Felder. Die Projektion entfernt ausschließlich
-CycloneDX-Komponenten vom Typ `file` ohne PURL oder CPE und bereinigt
-Referenzen auf entfernte Komponenten; Softwarekomponenten und ihre
-Beziehungen bleiben erhalten.
+erhalten keine zusätzlichen Felder. Die Projektion entfernt CycloneDX-Dateien
+ohne PURL, CPE oder SWID und bereinigt Referenzen auf entfernte Komponenten;
+Softwarekomponenten und ihre Beziehungen bleiben erhalten. Fehlt ein eigener
+Dependency-Eintrag der Image-Root, verbindet ihn die Projektion mit allen
+inventarisierten Softwarekomponenten einschließlich verschachtelter Komponenten.
+Diese strukturellen Kanten bezeichnen Inventarzugehörigkeit, keine direkten
+Paketabhängigkeiten oder Laufzeiterreichbarkeit; die Metadata-Property
+`studio1:inventory:root-edges` kennzeichnet sie entsprechend. Fehlende
+Dependency-Einträge einzelner Pakete bleiben unbekannt und werden nicht ergänzt.
 
 Die Action `.github/actions/project-dtrack-sbom` und der manuelle Workflow
 `.github/workflows/backfill-dtrack-sboms.yml` verwenden dieselbe lokale
 Projektion. Der Backfill liest nur vorhandene erfolgreiche Full-Records und
-SBOMs; er startet weder Scans noch Issue-Aufträge oder Dependency-Track-Uploads.
+SBOMs; er aktualisiert auch bereits vorhandene Varianten und ihre Records,
+ohne Full-SBOMs oder deren Records zu ändern. Er startet weder Scans noch
+Issue-Aufträge oder Dependency-Track-Uploads.
 Er benötigt eine bestätigte manuelle Ausführung auf `main` und veröffentlicht
 die Varianten über den geschützten Katalog-Publisher. Für eine rein lokale,
 nicht veröffentlichende Berechnung:
