@@ -41,7 +41,8 @@ def _remove_references(value, removed, key=None):
     if type(value) is list:
         result = []
         for item in value:
-            if key in ("dependsOn", "assemblies") and isinstance(item, str) and item in removed:
+            if key in ("dependsOn", "provides", "assemblies", "dependencies", "subjects") \
+                    and isinstance(item, str) and item in removed:
                 continue
             cleaned = _remove_references(item, removed)
             if cleaned is not None:

@@ -60,17 +60,29 @@ class DTrackProjectionTests(unittest.TestCase):
 
     def test_prunes_nested_metadata_components_and_bom_reference_arrays(self):
         bom = {
+            "components": [
+                {"type": "file", "name": "file", "bom-ref": "drop"},
+                {"type": "library", "name": "software", "bom-ref": "keep"},
+            ],
             "metadata": {"component": {
                 "type": "container", "name": "image",
                 "components": [{"type": "file", "name": "file", "bom-ref": "drop"}],
             }},
-            "compositions": [{"assemblies": ["keep", "drop"]}],
-            "annotations": [{"subjects": [{"ref": "drop"}, {"ref": "keep"}]}],
+            "dependencies": [
+                {"ref": "keep", "dependsOn": ["drop", "keep"], "provides": ["drop", "keep"]},
+                {"ref": "drop", "dependsOn": ["keep"], "provides": ["keep"]},
+            ],
+            "compositions": [{"assemblies": ["keep", "drop"], "dependencies": ["drop", "keep"]}],
+            "annotations": [{"subjects": ["drop", "keep"]}],
         }
         result = json.loads(project(json.dumps(bom).encode()))
+        self.assertEqual(result["components"], [{"type": "library", "name": "software", "bom-ref": "keep"}])
         self.assertEqual(result["metadata"]["component"]["components"], [])
-        self.assertEqual(result["compositions"], [{"assemblies": ["keep"]}])
-        self.assertEqual(result["annotations"], [{"subjects": [{"ref": "keep"}]}])
+        self.assertEqual(result["dependencies"], [
+            {"ref": "keep", "dependsOn": ["keep"], "provides": ["keep"]},
+        ])
+        self.assertEqual(result["compositions"], [{"assemblies": ["keep"], "dependencies": ["keep"]}])
+        self.assertEqual(result["annotations"], [{"subjects": ["keep"]}])
 
     def test_rejects_invalid_json_and_invalid_component_list(self):
         for raw in (b"", b'{"a":1,"a":2}', b'{"components":{}}'):
