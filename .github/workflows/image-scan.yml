@@ -176,6 +176,10 @@ jobs:
       upload_sha256: ${{ steps.upload.outputs.artifact-digest }}
       sbom_size: ${{ steps.validate.outputs.sbom_size }}
       sbom_sha256: ${{ steps.validate.outputs.sbom_sha256 }}
+      dtrack_artifact_id: ${{ steps.upload-dtrack.outputs.artifact-id }}
+      dtrack_upload_sha256: ${{ steps.upload-dtrack.outputs.artifact-digest }}
+      dtrack_size: ${{ steps.project-dtrack.outputs.dtrack_size }}
+      dtrack_sha256: ${{ steps.project-dtrack.outputs.dtrack_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -192,10 +196,24 @@ jobs:
           IMAGE_MANIFEST_DIGEST: ${{ needs.dispatch.outputs.manifest_digest }}
           IMAGE_PLATFORM: ${{ needs.dispatch.outputs.platform }}
         run: python3 -m scanner.pipeline validate
+      - id: project-dtrack
+        uses: ./.github/actions/project-dtrack-sbom
+        with:
+          sbom-path: ${{ runner.temp }}/validated-sbom/sbom.cdx.json
+          output-path: ${{ runner.temp }}/validated-dtrack/dtrack.cdx.json
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
+          name: validated-full-sbom-${{ github.run_id }}
           path: ${{ runner.temp }}/validated-sbom/sbom.cdx.json
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+      - id: upload-dtrack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: validated-dtrack-sbom-${{ github.run_id }}
+          path: ${{ steps.project-dtrack.outputs.dtrack-path }}
           archive: false
           if-no-files-found: error
           retention-days: 1
@@ -224,7 +242,7 @@ jobs:
 
   publish:
     needs: [dispatch, primary, handoff-validate]
-    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' && needs.primary.result == 'success' && needs.primary.outputs.artifact_id != '' && needs.handoff-validate.result == 'success' && needs.handoff-validate.outputs.artifact_id != '' && needs.handoff-validate.outputs.upload_sha256 != '' && needs.handoff-validate.outputs.sbom_size != '' && needs.handoff-validate.outputs.sbom_sha256 != '' }}
+    if: ${{ !cancelled() && needs.dispatch.result == 'success' && needs.dispatch.outputs.ready == 'true' && needs.dispatch.outputs.kind == 'scans' && needs.primary.result == 'success' && needs.primary.outputs.artifact_id != '' && needs.handoff-validate.result == 'success' && needs.handoff-validate.outputs.artifact_id != '' && needs.handoff-validate.outputs.upload_sha256 != '' && needs.handoff-validate.outputs.sbom_size != '' && needs.handoff-validate.outputs.sbom_sha256 != '' && needs.handoff-validate.outputs.dtrack_artifact_id != '' && needs.handoff-validate.outputs.dtrack_upload_sha256 != '' && needs.handoff-validate.outputs.dtrack_size != '' && needs.handoff-validate.outputs.dtrack_sha256 != '' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: image-sbom-catalog-data-writers-${{ github.repository }}
@@ -250,6 +268,10 @@ jobs:
       UPLOAD_SHA256: ${{ needs.handoff-validate.outputs.upload_sha256 }}
       SBOM_SIZE: ${{ needs.handoff-validate.outputs.sbom_size }}
       SBOM_SHA256: ${{ needs.handoff-validate.outputs.sbom_sha256 }}
+      DTRACK_ARTIFACT_ID: ${{ needs.handoff-validate.outputs.dtrack_artifact_id }}
+      DTRACK_UPLOAD_SHA256: ${{ needs.handoff-validate.outputs.dtrack_upload_sha256 }}
+      DTRACK_SIZE: ${{ needs.handoff-validate.outputs.dtrack_size }}
+      DTRACK_SHA256: ${{ needs.handoff-validate.outputs.dtrack_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -263,6 +285,12 @@ jobs:
         with:
           artifact-ids: ${{ needs.handoff-validate.outputs.artifact_id }}
           path: ${{ runner.temp }}/received-sbom
+          skip-decompress: true
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.handoff-validate.outputs.dtrack_artifact_id }}
+          path: ${{ runner.temp }}/received-dtrack-sbom
           skip-decompress: true
           digest-mismatch: error
       - id: app

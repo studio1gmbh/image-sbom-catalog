@@ -7,6 +7,8 @@ effective ref protections, bypasses and the publisher App are trust assumptions;
 the observable API checks do not prove them or provide atomic revocation.
 """
 
+from pathlib import Path
+
 from scanner import environment_guard, git_store, staging_handoff, state
 from scanner.artifact import (select_producer_job, verify_artifact_metadata,
                               verify_first_attempt_run)
@@ -50,6 +52,8 @@ def publish(store, api, env, token, directory, allowlist):
     original_id = number(env.get("PRODUCER_ARTIFACT_ID"))
     if original_id == validated_id:
         raise ScanError("Scan bundle and validated raw SBOM must be distinct artifacts")
+    if number(env.get("DTRACK_ARTIFACT_ID")) in (original_id, validated_id):
+        raise ScanError("DTrack SBOM must be a distinct validated artifact")
     workflow = api.json("/actions/workflows/image-scan.yml")
     if (type(workflow) is not dict or type(workflow.get("id")) is not int
             or workflow["id"] <= 0 or workflow.get("path") != WORKFLOW_PATH):
@@ -82,6 +86,9 @@ def publish(store, api, env, token, directory, allowlist):
         raise ScanError("Validated image differs from the durable scan claim")
     sbom = staging_handoff.read_verified_sbom(env, api, directory, events=("issues", "schedule", "workflow_dispatch"),
                                               workflow_path=WORKFLOW_PATH)
+    dtrack_sbom = staging_handoff.read_verified_dtrack_sbom(
+        env, api, Path(directory).parent / "received-dtrack-sbom",
+        events=("issues", "schedule", "workflow_dispatch"), workflow_path=WORKFLOW_PATH)
     publication = {
         "repository_id": repo_id, "workflow_id": workflow["id"], "workflow_path": WORKFLOW_PATH,
         "head_sha": sha, "run_id": run_id, "job_id": producer_id, "artifact_id": original_id,
@@ -93,7 +100,7 @@ def publish(store, api, env, token, directory, allowlist):
     for attempt in range(git_store.MAX_CAS_RETRIES + 1):
         try:
             return store.commit_scan_unchecked(snapshot.commit, token, now, sbom, allowlist,
-                                               publication=publication)
+                                               publication=publication, dtrack_sbom=dtrack_sbom)
         except git_store.StoreError as original:
             try:
                 current = store.read(identity=identity, allowlist=allowlist)

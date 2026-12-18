@@ -7,6 +7,9 @@ import unittest
 
 
 WORKFLOW = (Path(__file__).resolve().parents[1] / ".github/workflows/image-scan.yml").read_text()
+BACKFILL_WORKFLOW = (
+    Path(__file__).resolve().parents[1] / ".github/workflows/backfill-dtrack-sboms.yml"
+).read_text()
 JOBS = {
     match.group(1): match.group(2)
     for match in re.finditer(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", WORKFLOW, re.M | re.S)
@@ -108,7 +111,9 @@ class WorkerWorkflowTests(unittest.TestCase):
                     self.assertEqual(condition("handoff-validate", event, needs), kind == "scans")
                     needs["handoff-validate"] = need("success" if kind == "scans" else "skipped",
                                                      artifact_id="43", upload_sha256="hash",
-                                                     sbom_size="1", sbom_sha256="hash")
+                                                     sbom_size="1", sbom_sha256="hash",
+                                                     dtrack_artifact_id="44", dtrack_upload_sha256="hash",
+                                                     dtrack_size="1", dtrack_sha256="hash")
                     self.assertEqual(condition("publish", event, needs), kind == "scans")
                     self.assertEqual(condition("commit-index", event, needs), kind == "indexes")
                     self.assertFalse(condition("record-failure", event, needs))
@@ -123,7 +128,9 @@ class WorkerWorkflowTests(unittest.TestCase):
                          need(ready="false", kind="scans"), need(ready="true", kind="unknown")):
             needs = {"dispatch": dispatch, "primary": need(artifact_id="42"), "index": need(),
                      "handoff-validate": need(artifact_id="43", upload_sha256="h",
-                                              sbom_size="1", sbom_sha256="h")}
+                                              sbom_size="1", sbom_sha256="h",
+                                              dtrack_artifact_id="44", dtrack_upload_sha256="h",
+                                              dtrack_size="1", dtrack_sha256="h")}
             for job in ("primary", "handoff-validate", "publish", "index", "commit-index", "record-failure"):
                 with self.subTest(job=job, dispatch=dispatch):
                     self.assertFalse(condition(job, "schedule", needs))
@@ -140,7 +147,9 @@ class WorkerWorkflowTests(unittest.TestCase):
             self.assertFalse(condition("record-failure", "schedule", needs))
         needs = {"request": need(), "preflight": need(), "dispatch": need(ready="true", kind="scans"),
                  "primary": need(artifact_id="42"),
-                 "handoff-validate": need(artifact_id="43", upload_sha256="h", sbom_size="1", sbom_sha256="h"),
+                 "handoff-validate": need(artifact_id="43", upload_sha256="h", sbom_size="1", sbom_sha256="h",
+                                          dtrack_artifact_id="44", dtrack_upload_sha256="h",
+                                          dtrack_size="1", dtrack_sha256="h"),
                  "index": need()}
         for job in ("preflight", "dispatch", "primary", "handoff-validate", "publish", "index", "commit-index"):
             self.assertFalse(condition(job, "issues", needs, cancelled=True), job)
@@ -160,16 +169,36 @@ class WorkerWorkflowTests(unittest.TestCase):
     def test_missing_artifact_outputs_fail_closed(self):
         needs = {"dispatch": need(ready="true", kind="scans"), "primary": need(artifact_id="42"),
                  "handoff-validate": need(artifact_id="43", upload_sha256="h",
-                                          sbom_size="1", sbom_sha256="h")}
+                                          sbom_size="1", sbom_sha256="h",
+                                          dtrack_artifact_id="44", dtrack_upload_sha256="h",
+                                          dtrack_size="1", dtrack_sha256="h")}
         needs["primary"]["outputs.artifact_id"] = ""
         self.assertFalse(condition("handoff-validate", "issues", needs))
         self.assertFalse(condition("publish", "issues", needs))
         needs["primary"]["outputs.artifact_id"] = "42"
-        for name in ("artifact_id", "upload_sha256", "sbom_size", "sbom_sha256"):
+        for name in ("artifact_id", "upload_sha256", "sbom_size", "sbom_sha256",
+                     "dtrack_artifact_id", "dtrack_upload_sha256", "dtrack_size", "dtrack_sha256"):
             original = needs["handoff-validate"]["outputs." + name]
             needs["handoff-validate"]["outputs." + name] = ""
             self.assertFalse(condition("publish", "issues", needs), name)
             needs["handoff-validate"]["outputs." + name] = original
+
+    def test_scan_handoff_projects_the_validated_sbom_and_publishes_both_artifacts(self):
+        validator = JOBS["handoff-validate"]
+        publisher = JOBS["publish"]
+        self.assertIn("uses: ./.github/actions/project-dtrack-sbom", validator)
+        self.assertIn("sbom-path: ${{ runner.temp }}/validated-sbom/sbom.cdx.json", validator)
+        self.assertIn("id: upload-dtrack", validator)
+        self.assertIn("artifact-ids: ${{ needs.handoff-validate.outputs.dtrack_artifact_id }}", publisher)
+        self.assertIn("DTRACK_SHA256: ${{ needs.handoff-validate.outputs.dtrack_sha256 }}", publisher)
+
+    def test_manual_backfill_only_projects_existing_catalog_sboms(self):
+        self.assertIn("workflow_dispatch:", BACKFILL_WORKFLOW)
+        self.assertIn("environment: catalog-publisher", BACKFILL_WORKFLOW)
+        self.assertIn("python3 -m scanner.dtrack_backfill", BACKFILL_WORKFLOW)
+        self.assertNotIn("scanner.pipeline", BACKFILL_WORKFLOW)
+        self.assertNotIn("scanner.scan", BACKFILL_WORKFLOW)
+        self.assertNotIn("workflow_run:", BACKFILL_WORKFLOW)
 
     def test_result_script_fails_closed_even_when_no_task_is_ready(self):
         script = JOBS["result"].split("      - run: |\n", 1)[1]

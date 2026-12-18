@@ -161,6 +161,41 @@ class GitStoreTests(unittest.TestCase):
             self.store.commit_scan_unchecked(claimed.commit, token, 12, b"other", ALLOW)
         self.assertEqual(self.public_record(result.commit), record)
 
+    def test_scan_publishes_full_and_dtrack_files_with_separate_success_records(self):
+        initial = self.initialize()
+        claimed, token = self.claim(initial)
+        full = b"full sbom"
+        dtrack = b"projected sbom"
+        result = self.store.commit_scan_unchecked(
+            claimed.commit, token, 11, full, ALLOW, dtrack_sbom=dtrack)
+        dtrack_record_path, dtrack_path = consumer.dtrack_paths(IDENTITY)
+        root = self.server.commits[result.commit]["tree"]["sha"]
+        full_sbom_sha = self.store._entry(root, PATH)
+        dtrack_record = consumer.parse_dtrack_record(
+            self.server.blobs[self.store._entry(root, dtrack_record_path)], IDENTITY)
+        self.assertEqual(self.server.blobs[full_sbom_sha], full)
+        self.assertEqual(dtrack_record["sbom"]["path"], dtrack_path)
+        consumer.verify_dtrack_sbom(dtrack_record, self.server.blobs[self.store._entry(root, dtrack_path)])
+        self.assertEqual(self.public_record(result.commit)["sbom"]["path"], PATH)
+
+    def test_dtrack_backfill_preserves_full_record_and_sbom_bytes(self):
+        initial = self.initialize()
+        claimed, token = self.claim(initial)
+        full = b"full sbom"
+        published = self.store.commit_scan_unchecked(claimed.commit, token, 11, full, ALLOW)
+        full_record_path, _ = consumer.paths(IDENTITY)
+        root = self.server.commits[published.commit]["tree"]["sha"]
+        old_record_blob = self.store._entry(root, full_record_path)
+        old_sbom_blob = self.store._entry(root, PATH)
+        projected = b"projected sbom"
+        backfilled = self.store.write_dtrack_variant(published.commit, IDENTITY, full, projected, ALLOW)
+        self.assertNotEqual(backfilled.commit, published.commit)
+        new_root = self.server.commits[backfilled.commit]["tree"]["sha"]
+        self.assertEqual(self.store._entry(new_root, full_record_path), old_record_blob)
+        self.assertEqual(self.store._entry(new_root, PATH), old_sbom_blob)
+        again = self.store.write_dtrack_variant(backfilled.commit, IDENTITY, full, projected, ALLOW)
+        self.assertEqual(again.commit, backfilled.commit)
+
     def test_missing_marker_or_record_and_inconsistent_sbom_fail_closed(self):
         claimed, token = self.claim(self.initialize())
         self.store.commit_scan_unchecked(claimed.commit, token, 11, b"sbom", ALLOW)

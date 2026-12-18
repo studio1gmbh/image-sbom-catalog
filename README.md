@@ -554,6 +554,33 @@ Indexauflösung und aggregierter Auftragsstatus sind nicht Teil von v1; ein
 fehlender ARM-Datensatz beweist daher nicht, dass ARM nicht verfügbar ist.
 Ein unverträglicher Datenbranch ohne v1-Marker wird nicht still migriert.
 
+### DTrack-Varianten und Backfill
+
+Für Dependency-Track bleibt jede vollständige SBOM bytegenau unter ihrem
+bisherigen Pfad und in ihrem bisherigen Record. Die bereinigte Variante wird
+separat unter demselben Identitätspfad mit dem Dateinamen
+`<arch>.dtrack.cdx.json` abgelegt; ihr Erfolgsrecord liegt parallel unter
+`catalog/v1/dtrack-records/` und verwendet dasselbe v1-Erfolgsschema
+`{version,identity,status,sbom:{path,sha256}}`. Bestehende Full-Records
+erhalten keine zusätzlichen Felder. Die Projektion entfernt ausschließlich
+CycloneDX-Komponenten vom Typ `file` ohne PURL oder CPE und bereinigt
+Referenzen auf entfernte Komponenten; Softwarekomponenten und ihre
+Beziehungen bleiben erhalten.
+
+Die Action `.github/actions/project-dtrack-sbom` und der manuelle Workflow
+`.github/workflows/backfill-dtrack-sboms.yml` verwenden dieselbe lokale
+Projektion. Der Backfill liest nur vorhandene erfolgreiche Full-Records und
+SBOMs; er startet weder Scans noch Issue-Aufträge oder Dependency-Track-Uploads.
+Er benötigt eine bestätigte manuelle Ausführung auf `main` und veröffentlicht
+die Varianten über den geschützten Katalog-Publisher. Für eine rein lokale,
+nicht veröffentlichende Berechnung:
+
+```sh
+python3 -m scanner.dtrack_backfill \
+  --catalog-data ./catalog-data \
+  --output ./dtrack-backfill
+```
+
 Der Scanner schreibt jeden relevanten Scanstatus zusammen mit seinem Dokument
 und dem internen Zustand in einen Git-CAS-Commit; bei `succeeded` enthält
 derselbe Commit zusätzlich die SBOM. Parallel konkurrierende Updates werden

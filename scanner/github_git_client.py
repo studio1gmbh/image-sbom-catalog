@@ -34,7 +34,11 @@ _OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 _REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,4096}\Z")
 _SBOM = re.compile(r"sboms/docker[.]io/(.+)/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]cdx[.]json\Z")
+_DTRACK_SBOM = re.compile(
+    r"sboms/docker[.]io/(.+)/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]dtrack[.]cdx[.]json\Z")
 _RECORD = re.compile(r"catalog/v1/records/docker[.]io/(.+)/~/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]json\Z")
+_DTRACK_RECORD = re.compile(
+    r"catalog/v1/dtrack-records/docker[.]io/(.+)/~/sha256-([0-9a-f]{64})/linux/(amd64|arm64)[.]json\Z")
 _SMALL_RESPONSE = 1024 * 1024
 _TREE_RESPONSE = 32 * 1024 * 1024
 _BLOB_RESPONSE = 50 * 1024 * 1024
@@ -79,9 +83,14 @@ def _check_path(path):
     match = _SBOM.fullmatch(path)
     if match and len(match[1]) <= 255 and REPOSITORY.fullmatch(match[1]):
         return MAX_SBOM
+    match = _DTRACK_SBOM.fullmatch(path)
+    if match and len(match[1]) <= 255 and REPOSITORY.fullmatch(match[1]):
+        return MAX_SBOM
     match = _RECORD.fullmatch(path)
     if not match or len(match[1]) > 255 or not REPOSITORY.fullmatch(match[1]):
-        raise APIError(None, "Invalid addition path")
+        match = _DTRACK_RECORD.fullmatch(path)
+        if not match or len(match[1]) > 255 or not REPOSITORY.fullmatch(match[1]):
+            raise APIError(None, "Invalid addition path")
     return MAX_RECORD
 
 
@@ -110,8 +119,9 @@ def _additions(items):
         result.append({"path": path, "contents": content})
     if STATE_PATH not in paths:
         raise APIError(None, "State addition required")
-    if sum(1 for path in paths if _SBOM.fullmatch(path)) > 1:
-        raise APIError(None, "At most one SBOM addition is allowed")
+    if (sum(1 for path in paths if _SBOM.fullmatch(path)) > 1
+            or sum(1 for path in paths if _DTRACK_SBOM.fullmatch(path)) > 1):
+        raise APIError(None, "At most one full and one DTrack SBOM addition are allowed")
     return result
 
 

@@ -1,0 +1,35 @@
+name: Project DTrack SBOM
+description: Remove plain file components from a validated CycloneDX SBOM.
+inputs:
+  sbom-path:
+    description: Path to the validated full CycloneDX SBOM
+    required: true
+  output-path:
+    description: Destination path for the DTrack projection
+    required: true
+outputs:
+  dtrack-path:
+    description: Path to the projected DTrack SBOM
+    value: ${{ steps.project.outputs.dtrack-path }}
+  dtrack_size:
+    description: Size of the projected SBOM in bytes
+    value: ${{ steps.project.outputs.dtrack_size }}
+  dtrack_sha256:
+    description: SHA-256 digest of the projected SBOM bytes
+    value: ${{ steps.project.outputs.dtrack_sha256 }}
+runs:
+  using: composite
+  steps:
+    - id: project
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.sbom-path }}
+        OUTPUT_PATH: ${{ inputs.output-path }}
+        PYTHONPATH: ${{ github.action_path }}/../../..
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_ACTION_PATH/../../../scanner/dtrack.py" \
+          --input "$SBOM_PATH" \
+          --output "$OUTPUT_PATH" \
+          --github-output "$GITHUB_OUTPUT"
+        printf 'dtrack-path=%s\n' "$OUTPUT_PATH" >> "$GITHUB_OUTPUT"

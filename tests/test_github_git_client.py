@@ -106,7 +106,8 @@ class GitHubGitClientTests(unittest.TestCase):
         initial, scan = self.initialize()
         running, fence = state.claim(initial.state, "scans", scan, 10, 30, "claim-1")
         running_snapshot = self.store.write(initial.commit, running)
-        done = self.store.commit_scan_unchecked(running_snapshot.commit, fence, 11, b"sample", ALLOW)
+        done = self.store.commit_scan_unchecked(running_snapshot.commit, fence, 11, b"sample", ALLOW,
+                                                dtrack_sbom=b"projected")
         read = self.store.read(identity=IDENTITY, allowlist=ALLOW)
         self.assertEqual((read.commit, read.sbom), (done.commit, b"sample"))
         self.assertEqual(read.state["scans"][scan]["status"], "succeeded")
@@ -114,7 +115,8 @@ class GitHubGitClientTests(unittest.TestCase):
         payload = json.loads(mutations[-1].data)["variables"]["input"]
         self.assertEqual(payload["expectedHeadOid"], running_snapshot.commit)
         self.assertEqual({a["path"] for a in payload["fileChanges"]["additions"]},
-                         {git_store.STATE_PATH, PATH, consumer.paths(IDENTITY)[0]})
+                         {git_store.STATE_PATH, PATH, consumer.paths(IDENTITY)[0],
+                          *consumer.dtrack_paths(IDENTITY)})
         self.assertEqual(self.http.git.commits[done.commit]["parents"], [{"sha": running_snapshot.commit}])
         for request, timeout in self.http.requests:
             self.assertEqual(timeout, 7)

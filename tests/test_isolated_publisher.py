@@ -23,12 +23,21 @@ class IsolatedPublisherTests(unittest.TestCase):
         self.data = b"opaque bytes; no JSON parsed by publisher"
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        (Path(self.temp.name) / "sbom.cdx.json").write_bytes(self.data)
+        self.full_directory = Path(self.temp.name) / "received-sbom"
+        self.dtrack_directory = Path(self.temp.name) / "received-dtrack-sbom"
+        self.full_directory.mkdir()
+        self.dtrack_directory.mkdir()
+        (self.full_directory / "sbom.cdx.json").write_bytes(self.data)
+        self.dtrack_data = b"opaque projected bytes"
+        (self.dtrack_directory / "dtrack.cdx.json").write_bytes(self.dtrack_data)
         self.env = context(self.data)
+        dtrack_digest = hashlib.sha256(self.dtrack_data).hexdigest()
         self.env.update(GITHUB_REPOSITORY=environment_guard.REPOSITORY,
                         WORKFLOW_REF=environment_guard.REPOSITORY + "/" +
                         isolated_publisher.WORKFLOW_PATH + "@refs/heads/main",
                         PRODUCER_RESULT="success", PRODUCER_ARTIFACT_ID="11",
+                        DTRACK_ARTIFACT_ID="12", DTRACK_SIZE=str(len(self.dtrack_data)),
+                        DTRACK_SHA256=dtrack_digest, DTRACK_UPLOAD_SHA256=dtrack_digest,
                         IMAGE_REGISTRY=IDENTITY["registry"], IMAGE_REPOSITORY=IDENTITY["repository"],
                         IMAGE_MANIFEST_DIGEST=IDENTITY["manifest-digest"], IMAGE_PLATFORM=IDENTITY["platform"])
         self.api = mock.Mock()
@@ -54,12 +63,14 @@ class IsolatedPublisherTests(unittest.TestCase):
                 "total_count": 2, "jobs": [job, dict(job, id=51, name="handoff-validate")]},
             "/actions/artifacts/10": metadata(self.data),
             "/actions/artifacts/11": dict(metadata(self.data), id=11),
+            "/actions/artifacts/12": metadata(self.dtrack_data, 12),
         }
         self.api.json.side_effect = lambda path: copy.deepcopy(self.responses[path])
 
     def publish(self, **overrides):
         env = dict(self.env, **overrides)
-        return isolated_publisher.publish(self.store, self.api, env, self.token, self.temp.name, ALLOW)
+        return isolated_publisher.publish(self.store, self.api, env, self.token,
+                                          str(self.full_directory), ALLOW)
 
     @mock.patch("scanner.bundle.validate_bundle", side_effect=AssertionError("privileged bundle parsing"))
     def test_commits_only_same_run_verified_opaque_bytes_and_status(self, validator):
@@ -166,7 +177,7 @@ class IsolatedPublisherTests(unittest.TestCase):
 
     def test_limit_sized_raw_sbom_is_committed_without_parsing(self):
         data = b"x" * git_store.MAX_SBOM
-        (Path(self.temp.name) / "sbom.cdx.json").write_bytes(data)
+        (self.full_directory / "sbom.cdx.json").write_bytes(data)
         digest = hashlib.sha256(data).hexdigest()
         self.env.update(SBOM_SIZE=str(len(data)), SBOM_SHA256=digest, UPLOAD_SHA256=digest)
         self.responses["/actions/artifacts/10"] = metadata(data)

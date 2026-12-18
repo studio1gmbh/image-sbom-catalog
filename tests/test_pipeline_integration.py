@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scanner import environment_guard, git_store, isolated_publisher, pipeline, staging_handoff, staging_verify, state
+from scanner import (consumer, dtrack, environment_guard, git_store, isolated_publisher, pipeline,
+                     staging_handoff, staging_verify, state)
 from scanner.scan import ScanError
 from test_bundle import archive, documents
 from test_git_store import FakeGitHub
@@ -36,6 +37,10 @@ class PipelineIntegrationTests(unittest.TestCase):
                         ISSUE_REGISTRY=request["registry"], ISSUE_REPOSITORY=request["repository"],
                         ISSUE_MANIFEST_DIGEST=request["manifest_digest"], ISSUE_PLATFORM=request["platform"],
                         ISSUE_INDEX_DIGEST=request["index_digest"])
+        self.dtrack_bom = dtrack.project(self.bom)
+        dtrack_digest = hashlib.sha256(self.dtrack_bom).hexdigest()
+        self.env.update(DTRACK_ARTIFACT_ID="12", DTRACK_SIZE=str(len(self.dtrack_bom)),
+                        DTRACK_SHA256=dtrack_digest, DTRACK_UPLOAD_SHA256=dtrack_digest)
         self.server = FakeGitHub()
         self.store = git_store.GitStore(self.server)
         base = self.store.read(allow_missing=True)
@@ -63,6 +68,7 @@ class PipelineIntegrationTests(unittest.TestCase):
                 "total_count": 2, "jobs": [job, dict(job, id=51, name="handoff-validate")]},
             "/actions/artifacts/11": self.metadata(11, self.archive),
             "/actions/artifacts/10": self.metadata(10, self.bom),
+            "/actions/artifacts/12": self.metadata(12, self.dtrack_bom),
         }
         self.api.json.side_effect = lambda path: copy.deepcopy(self.responses[path])
         self.api.archive.return_value = self.archive
@@ -85,10 +91,17 @@ class PipelineIntegrationTests(unittest.TestCase):
                 workflow_path=pipeline.WORKFLOW)
             schema_validator.assert_called_once()
         self.assertEqual(sbom, self.bom)
-        with tempfile.TemporaryDirectory() as directory:
-            size, digest = staging_handoff.prepare(sbom, Path(directory) / "sbom.cdx.json")
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "received-sbom"
+            dtrack_directory = Path(temporary) / "received-dtrack-sbom"
+            directory.mkdir()
+            dtrack_directory.mkdir()
+            size, digest = staging_handoff.prepare(sbom, directory / "sbom.cdx.json")
+            dtrack_size, dtrack_digest = staging_handoff.prepare(
+                self.dtrack_bom, dtrack_directory / "dtrack.cdx.json")
             self.env.update(VALIDATOR_RESULT="success", VALIDATED_ARTIFACT_ID="10", SBOM_SIZE=str(size),
-                            SBOM_SHA256=digest, UPLOAD_SHA256=digest)
+                            SBOM_SHA256=digest, UPLOAD_SHA256=digest, DTRACK_SIZE=str(dtrack_size),
+                            DTRACK_SHA256=dtrack_digest, DTRACK_UPLOAD_SHA256=dtrack_digest)
             token = [claim["kind"], claim["key"], int(claim["task_run"]),
                      int(claim["task_attempt"]), claim["claim_id"]]
             with mock.patch("scanner.bundle.validate_bundle", side_effect=AssertionError("privileged parse")):
@@ -97,6 +110,17 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertEqual(saved.commit, result.commit)
             self.assertEqual(saved.sbom, self.bom)
             self.assertEqual(saved.state["scans"][claim["key"]]["status"], "succeeded")
+            root = self.server.commits[result.commit]["tree"]["sha"]
+            full_record_sha = self.store._entry(root, consumer.paths(self.request)[0])
+            self.assertEqual(consumer.parse_record(self.server.blobs[full_record_sha],
+                                                   self.request)["sbom"]["path"],
+                             consumer.paths(self.request)[1])
+            dtrack_record_path, dtrack_path = consumer.dtrack_paths(self.request)
+            dtrack_record_sha = self.store._entry(root, dtrack_record_path)
+            dtrack_sbom_sha = self.store._entry(root, dtrack_path)
+            dtrack_record = consumer.parse_dtrack_record(self.server.blobs[dtrack_record_sha], self.request)
+            self.assertEqual(dtrack_record["sbom"]["path"], dtrack_path)
+            consumer.verify_dtrack_sbom(dtrack_record, self.server.blobs[dtrack_sbom_sha])
             with self.assertRaises(ScanError):
                 isolated_publisher.publish(self.store, self.api, self.env, token, directory, ALLOW)
 
@@ -123,8 +147,10 @@ class PipelineIntegrationTests(unittest.TestCase):
                         SBOM_SHA256=digest, UPLOAD_SHA256=digest)
         token = [claim["kind"], claim["key"], int(claim["task_run"]),
                  int(claim["task_attempt"]), claim["claim_id"]]
-        with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "sbom.cdx.json").write_bytes(b"x" * len(self.bom))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "received-sbom"
+            directory.mkdir()
+            (directory / "sbom.cdx.json").write_bytes(b"x" * len(self.bom))
             with self.assertRaises(ScanError):
                 isolated_publisher.publish(self.store, self.api, self.env, token, directory, ALLOW)
         self.assertEqual(self.store.read().commit, before)

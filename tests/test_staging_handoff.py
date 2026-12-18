@@ -24,8 +24,8 @@ def context(data):
             "UPLOAD_SHA256": digest}
 
 
-def metadata(data):
-    return {"id": 10, "expired": False, "size_in_bytes": len(data),
+def metadata(data, artifact_id=10):
+    return {"id": artifact_id, "expired": False, "size_in_bytes": len(data),
             "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
             "workflow_run": {"id": 20, "repository_id": 30, "head_repository_id": 30, "head_sha": SHA}}
 
@@ -59,6 +59,29 @@ class StagingHandoffTests(unittest.TestCase):
         self.assertEqual(captured, self.data)
         with self.assertRaisesRegex(ScanError, "digest mismatch"):
             staging_handoff.read_verified_sbom(self.env, self.api, self.root)
+
+    def test_dtrack_artifact_is_verified_as_a_separate_same_run_file(self):
+        data = b"projected sbom"
+        digest = hashlib.sha256(data).hexdigest()
+        env = dict(self.env, DTRACK_ARTIFACT_ID="12", DTRACK_SIZE=str(len(data)),
+                   DTRACK_SHA256=digest, DTRACK_UPLOAD_SHA256=digest)
+        directory = self.root / "dtrack"
+        directory.mkdir()
+        (directory / "dtrack.cdx.json").write_bytes(data)
+        self.api.json.side_effect = lambda path: (
+            metadata(self.data) if path.endswith("/10") else metadata(data, 12))
+
+        received = staging_handoff.read_verified_dtrack_sbom(env, self.api, directory)
+
+        self.assertEqual(received, data)
+        self.assertEqual(self.api.json.call_args_list, [
+            mock.call("/actions/artifacts/12"),
+        ])
+
+        for field, value in (("DTRACK_ARTIFACT_ID", "10"), ("DTRACK_SIZE", ""),
+                             ("DTRACK_SHA256", "0" * 64), ("DTRACK_UPLOAD_SHA256", "")):
+            with self.subTest(field=field), self.assertRaises(ScanError):
+                staging_handoff.read_verified_dtrack_sbom(dict(env, **{field: value}), self.api, directory)
 
     def test_corrupt_missing_and_wrong_metadata_fail(self):
         path = self.transfer()
