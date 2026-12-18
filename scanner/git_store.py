@@ -438,9 +438,8 @@ class GitStore:
                     self._read_blob(record_sha, consumer.MAX_RECORD), identity)
                 existing_sbom = self._read_blob(sbom_sha, MAX_SBOM)
                 consumer.verify_dtrack_sbom(record, existing_sbom)
-                if existing_sbom != dtrack_sbom:
-                    raise StoreError("Existing DTrack projection differs from source projection")
-                return Snapshot(expected_commit, base.state, base.sbom)
+                if existing_sbom == dtrack_sbom:
+                    return Snapshot(expected_commit, base.state, base.sbom)
         except ScanError as exc:
             raise StoreError("Invalid source or DTrack catalog entry") from exc
         try:

@@ -89,6 +89,7 @@ def prepare(catalog_data_directory, output_directory, allowlist):
         full_sbom = _read(catalog_data, full_path, MAX_SBOM_BYTES)
         consumer.verify_sbom(record, full_sbom)
         dtrack_record_path, dtrack_path = consumer.dtrack_paths(identity)
+        projected = dtrack.project(full_sbom)
         existing_record = (catalog_data / dtrack_record_path).exists()
         existing_sbom = (catalog_data / dtrack_path).exists()
         if existing_record or existing_sbom:
@@ -98,10 +99,8 @@ def prepare(catalog_data_directory, output_directory, allowlist):
             existing_dtrack_record = consumer.parse_dtrack_record(raw_dtrack_record, identity)
             dtrack_sbom = _read(catalog_data, dtrack_path, MAX_SBOM_BYTES)
             consumer.verify_dtrack_sbom(existing_dtrack_record, dtrack_sbom)
-            if dtrack_sbom != dtrack.project(full_sbom):
-                raise ScanError("Existing DTrack SBOM does not match the projection")
-            continue
-        projected = dtrack.project(full_sbom)
+            if dtrack_sbom == projected:
+                continue
         raw_dtrack_record = consumer.encode_dtrack_record(identity, projected)
         _write_stage(output, dtrack_path, projected)
         _write_stage(output, dtrack_record_path, raw_dtrack_record)

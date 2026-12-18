@@ -190,11 +190,22 @@ class GitStoreTests(unittest.TestCase):
         projected = b"projected sbom"
         backfilled = self.store.write_dtrack_variant(published.commit, IDENTITY, full, projected, ALLOW)
         self.assertNotEqual(backfilled.commit, published.commit)
-        new_root = self.server.commits[backfilled.commit]["tree"]["sha"]
+        updated = b"updated projected sbom"
+        refreshed = self.store.write_dtrack_variant(backfilled.commit, IDENTITY, full, updated, ALLOW)
+        self.assertNotEqual(refreshed.commit, backfilled.commit)
+        new_root = self.server.commits[refreshed.commit]["tree"]["sha"]
         self.assertEqual(self.store._entry(new_root, full_record_path), old_record_blob)
         self.assertEqual(self.store._entry(new_root, PATH), old_sbom_blob)
-        again = self.store.write_dtrack_variant(backfilled.commit, IDENTITY, full, projected, ALLOW)
-        self.assertEqual(again.commit, backfilled.commit)
+        dtrack_record_path, dtrack_path = consumer.dtrack_paths(IDENTITY)
+        dtrack_record = consumer.parse_dtrack_record(
+            self.server.blobs[self.store._entry(new_root, dtrack_record_path)], IDENTITY)
+        self.assertEqual(self.server.blobs[self.store._entry(new_root, dtrack_path)], updated)
+        consumer.verify_dtrack_sbom(dtrack_record, updated)
+        again = self.store.write_dtrack_variant(refreshed.commit, IDENTITY, full, updated, ALLOW)
+        self.assertEqual(again.commit, refreshed.commit)
+        with self.assertRaises(git_store.StoreError):
+            self.store.write_dtrack_variant(backfilled.commit, IDENTITY, full, b"stale", ALLOW)
+        self.assertEqual(self.server.head, refreshed.commit)
 
     def test_missing_marker_or_record_and_inconsistent_sbom_fail_closed(self):
         claimed, token = self.claim(self.initialize())

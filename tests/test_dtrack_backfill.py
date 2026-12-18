@@ -20,6 +20,7 @@ class DTrackBackfillTests(unittest.TestCase):
         self.record_path = consumer.paths(IDENTITY)[0]
         self.full = json.dumps({
             "bomFormat": "CycloneDX",
+            "metadata": {"component": {"bom-ref": "image"}},
             "components": [
                 {"type": "file", "name": "/app/config.php", "bom-ref": "file"},
                 {"type": "library", "name": "php-cli", "bom-ref": "php"},
@@ -48,7 +49,7 @@ class DTrackBackfillTests(unittest.TestCase):
         consumer.verify_dtrack_sbom(record, variants[0].dtrack_sbom)
         self.assertEqual((self.catalog / self.full_path).read_bytes(), self.full)
 
-    def test_existing_matching_projection_is_skipped_and_mismatch_fails(self):
+    def test_existing_matching_projection_is_skipped_and_corruption_fails(self):
         projected = dtrack.project(self.full)
         record_path, sbom_path = consumer.dtrack_paths(IDENTITY)
         self._write(record_path, consumer.encode_dtrack_record(IDENTITY, projected))
@@ -59,6 +60,29 @@ class DTrackBackfillTests(unittest.TestCase):
         (self.catalog / sbom_path).write_bytes(b"wrong")
         with self.assertRaises(ScanError):
             dtrack_backfill.prepare(self.catalog, self.output, ALLOW)
+
+    def test_existing_old_variant_and_record_are_updated_without_changing_full_files(self):
+        old = json.dumps({"metadata": {"component": {"bom-ref": "image"}},
+                          "components": [{"type": "library", "name": "php-cli", "bom-ref": "php"}],
+                          "dependencies": [{"ref": "php", "dependsOn": []}]}).encode()
+        record_path, sbom_path = consumer.dtrack_paths(IDENTITY)
+        old_record = consumer.encode_dtrack_record(IDENTITY, old)
+        self._write(record_path, old_record)
+        self._write(sbom_path, old)
+        full_record = (self.catalog / self.record_path).read_bytes()
+
+        succeeded, variants = dtrack_backfill.prepare(self.catalog, self.output, ALLOW)
+
+        self.assertEqual(succeeded, 1)
+        self.assertEqual(len(variants), 1)
+        updated = (self.output / sbom_path).read_bytes()
+        self.assertEqual(updated, dtrack.project(self.full))
+        consumer.verify_dtrack_sbom(
+            consumer.parse_dtrack_record((self.output / record_path).read_bytes(), IDENTITY), updated)
+        self.assertEqual((self.catalog / self.full_path).read_bytes(), self.full)
+        self.assertEqual((self.catalog / self.record_path).read_bytes(), full_record)
+        self.assertEqual((self.catalog / sbom_path).read_bytes(), old)
+        self.assertEqual((self.catalog / record_path).read_bytes(), old_record)
 
 
 if __name__ == "__main__":

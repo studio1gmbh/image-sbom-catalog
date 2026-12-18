@@ -13,6 +13,49 @@ from scanner.scan import ScanError
 
 
 class DTrackProjectionTests(unittest.TestCase):
+    def test_inventory_root_connects_nested_software_without_inventing_package_edges(self):
+        bom = {
+            "metadata": {"component": {"type": "container", "name": "image", "bom-ref": "image",
+                                       "components": [{"type": "library", "bom-ref": "nested-root"}]},
+                         "properties": [{"name": "existing", "value": "value"}]},
+            "components": [
+                {"type": "library", "bom-ref": "a", "components": [
+                    {"type": "file", "bom-ref": "removed", "components": [
+                        {"type": "library", "bom-ref": "nested"}]},
+                ]},
+                {"type": "library", "bom-ref": "b"},
+                {"type": "library", "name": "without-ref"},
+            ],
+            "dependencies": [{"ref": "a", "dependsOn": ["b"]},
+                             {"ref": "b", "dependsOn": ["a"]}],
+        }
+        projected = project(json.dumps(bom).encode())
+        result = json.loads(projected)
+        self.assertEqual(result["dependencies"], bom["dependencies"] + [
+            {"ref": "image", "dependsOn": ["a", "b", "nested", "nested-root"]}])
+        self.assertEqual(result["metadata"]["properties"], bom["metadata"]["properties"] + [{
+            "name": "studio1:inventory:root-edges",
+            "value": "structural-membership-not-direct-requirements",
+        }])
+        self.assertEqual(project(projected), projected)
+
+    def test_existing_root_dependency_is_not_extended_or_marked(self):
+        bom = {
+            "metadata": {"component": {"bom-ref": "image"}},
+            "components": [{"type": "library", "bom-ref": "a"},
+                           {"type": "library", "bom-ref": "b"}],
+            "dependencies": [{"ref": "image", "dependsOn": ["a"]},
+                             {"ref": "a", "dependsOn": ["image"]}],
+        }
+        result = json.loads(project(json.dumps(bom).encode()))
+        self.assertEqual(result["dependencies"], bom["dependencies"])
+        self.assertEqual(result["metadata"], bom["metadata"])
+
+    def test_root_without_dependencies_or_inventoried_components(self):
+        bom = {"metadata": {"component": {"bom-ref": "image"}}}
+        result = json.loads(project(json.dumps(bom).encode()))
+        self.assertEqual(result["dependencies"], [{"ref": "image", "dependsOn": []}])
+
     def test_removes_plain_files_and_prunes_references_but_keeps_software(self):
         bom = {
             "bomFormat": "CycloneDX",
