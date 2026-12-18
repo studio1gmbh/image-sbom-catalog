@@ -1,0 +1,61 @@
+name: Backfill DTrack SBOM variants
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Publish DTrack projections for existing successful catalog SBOMs
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+  WORKFLOW_REF: ${{ github.workflow_ref }}
+
+jobs:
+  backfill:
+    if: ${{ inputs.confirm }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: image-sbom-catalog-data-writers-${{ github.repository }}
+      queue: max
+    environment: catalog-publisher
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: refs/heads/catalog-data
+          path: catalog-data
+          persist-credentials: false
+      - name: Check protected writer policy before publisher credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKFILL_CONFIRM: ${{ inputs.confirm }}
+        run: >-
+          python3 -m scanner.dtrack_backfill
+          --catalog-data "$GITHUB_WORKSPACE/catalog-data"
+          --output "$RUNNER_TEMP/dtrack-backfill"
+          --preflight
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.CATALOG_PUBLISHER_APP_ID }}
+          private-key: ${{ secrets.CATALOG_PUBLISHER_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Project existing SBOMs and publish catalog variants
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHER_TOKEN: ${{ steps.app.outputs.token }}
+          BACKFILL_CONFIRM: ${{ inputs.confirm }}
+        run: >-
+          python3 -m scanner.dtrack_backfill
+          --catalog-data "$GITHUB_WORKSPACE/catalog-data"
+          --output "$RUNNER_TEMP/dtrack-backfill"
+          --publish

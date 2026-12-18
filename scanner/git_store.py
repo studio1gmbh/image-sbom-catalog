@@ -281,7 +281,7 @@ class GitStore:
             raise StoreError("Unable to read issue closure ledger") from exc
 
     def write(self, expected_commit, new_state, *, sbom_identity=None, sbom=None,
-              allowlist=None, initialize=False, closure_intents=None):
+              dtrack_identity=None, dtrack_sbom=None, allowlist=None, initialize=False, closure_intents=None):
         """Commit trusted state and optional opaque SBOM together, or raise Conflict.
 
         On uncertain transport failure reread the branch to determine the outcome;
@@ -293,6 +293,8 @@ class GitStore:
         raw_state = _encode_state(new_state)
         if (sbom_identity is None) != (sbom is None):
             raise StoreError("SBOM and identity must be supplied together")
+        if (dtrack_identity is None) != (dtrack_sbom is None):
+            raise StoreError("DTrack SBOM and identity must be supplied together")
         path = None
         if sbom is not None:
             if type(sbom) is not bytes or not 0 < len(sbom) <= MAX_SBOM:
@@ -354,6 +356,20 @@ class GitStore:
             if path is not None:
                 additions.append({"path": path,
                                   "contents": base64.b64encode(sbom).decode("ascii")})
+            if dtrack_sbom is not None:
+                try:
+                    dtrack_record_path, dtrack_path = consumer.dtrack_paths(dtrack_identity)
+                    raw_dtrack_record = consumer.encode_dtrack_record(dtrack_identity, dtrack_sbom)
+                except (ScanError, TypeError, KeyError) as exc:
+                    raise StoreError("Unable to create public DTrack record") from exc
+                if not any(task["identity"] == dtrack_identity and task["status"] == "succeeded"
+                           for task in new_state["scans"].values()):
+                    raise StoreError("DTrack SBOM requires a successful matching scan")
+                for dtrack_addition_path, content in (
+                        (dtrack_record_path, raw_dtrack_record), (dtrack_path, dtrack_sbom)):
+                    self._entry(root, dtrack_addition_path)
+                    additions.append({"path": dtrack_addition_path,
+                                      "contents": base64.b64encode(content).decode("ascii")})
             try:
                 result = self.client.create_commit_on_branch(
                     REF, expected_commit, additions, "Update catalog data")
@@ -383,7 +399,8 @@ class GitStore:
         except APIError as exc:
             raise StoreError("GitHub data operation failed") from exc
 
-    def commit_scan_unchecked(self, expected_commit, token, now, sbom, allowlist, *, publication=None):
+    def commit_scan_unchecked(self, expected_commit, token, now, sbom, allowlist, *, publication=None,
+                              dtrack_sbom=None):
         """Commit a fenced scan and state atomically; does not validate provenance or SBOM.
 
         This is not a safe publisher on its own. Lease expiry permits a
@@ -398,7 +415,52 @@ class GitStore:
         except (state.StateError, KeyError, TypeError, IndexError) as exc:
             raise StoreError("Invalid or stale scan fence") from exc
         return self.write(expected_commit, completed, sbom_identity=identity, sbom=sbom,
+                          dtrack_identity=identity if dtrack_sbom is not None else None,
+                          dtrack_sbom=dtrack_sbom,
                           allowlist=allowlist)
+
+    def write_dtrack_variant(self, expected_commit, identity, full_sbom, dtrack_sbom, allowlist):
+        """Publish one projection and its descriptor without changing full catalog data."""
+        try:
+            base = self._read_at(_sha(expected_commit), identity=identity, allowlist=allowlist)
+            if base.state is None or base.sbom != full_sbom:
+                raise StoreError("Full SBOM changed since projection")
+            tasks = [task for task in base.state["scans"].values() if task["identity"] == identity]
+            if not tasks or tasks[0]["status"] != "succeeded":
+                raise StoreError("DTrack projection requires a successful full SBOM")
+            record_path, sbom_path = consumer.dtrack_paths(identity)
+            root = self._root(expected_commit)
+            record_sha, sbom_sha = self._entry(root, record_path), self._entry(root, sbom_path)
+            if record_sha is not None or sbom_sha is not None:
+                if record_sha is None or sbom_sha is None:
+                    raise StoreError("Incomplete existing DTrack publication")
+                record = consumer.parse_dtrack_record(
+                    self._read_blob(record_sha, consumer.MAX_RECORD), identity)
+                existing_sbom = self._read_blob(sbom_sha, MAX_SBOM)
+                consumer.verify_dtrack_sbom(record, existing_sbom)
+                if existing_sbom != dtrack_sbom:
+                    raise StoreError("Existing DTrack projection differs from source projection")
+                return Snapshot(expected_commit, base.state, base.sbom)
+        except ScanError as exc:
+            raise StoreError("Invalid source or DTrack catalog entry") from exc
+        try:
+            return self.write(expected_commit, base.state, dtrack_identity=identity,
+                              dtrack_sbom=dtrack_sbom, allowlist=allowlist)
+        except StoreError as original:
+            try:
+                current = self.read(identity=identity, allowlist=allowlist)
+                record_sha, sbom_sha = self._entry(self._root(current.commit), record_path), \
+                    self._entry(self._root(current.commit), sbom_path)
+                if record_sha is not None and sbom_sha is not None:
+                    record = consumer.parse_dtrack_record(
+                        self._read_blob(record_sha, consumer.MAX_RECORD), identity)
+                    existing_sbom = self._read_blob(sbom_sha, MAX_SBOM)
+                    consumer.verify_dtrack_sbom(record, existing_sbom)
+                    if existing_sbom == dtrack_sbom and current.sbom == full_sbom:
+                        return current
+            except (APIError, ScanError, StoreError):
+                pass
+            raise original
 
     def claim(self, expected_commit, kind, key, now, lease_seconds, claim_id, *, github_run_id=None):
         """Return a usable claim only after the claim's CAS commit succeeds."""

@@ -26,6 +26,12 @@ def paths(identity):
     return record, sbom
 
 
+def dtrack_paths(identity):
+    record, sbom = paths(identity)
+    return (record.replace("catalog/v1/records/", "catalog/v1/dtrack-records/", 1),
+            sbom.removesuffix(".cdx.json") + ".dtrack.cdx.json")
+
+
 def encode_record(identity, status, sbom=None):
     _, path = paths(identity)
     if type(status) is not str or status not in STATUSES:
@@ -41,6 +47,23 @@ def encode_record(identity, status, sbom=None):
            + "\n").encode("utf-8")
     if len(raw) > MAX_RECORD:
         raise ScanError("Public scan record too large")
+    return raw
+
+
+def encode_dtrack_record(identity, sbom):
+    _, path = dtrack_paths(identity)
+    if type(sbom) is not bytes or not 0 < len(sbom) <= MAX_SBOM_BYTES:
+        raise ScanError("DTrack record requires a valid SBOM")
+    record = {
+        "version": 1,
+        "identity": identity,
+        "status": "succeeded",
+        "sbom": {"path": path, "sha256": "sha256:" + hashlib.sha256(sbom).hexdigest()},
+    }
+    raw = (json.dumps(record, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+           + "\n").encode("utf-8")
+    if len(raw) > MAX_RECORD:
+        raise ScanError("DTrack record too large")
     return raw
 
 
@@ -68,6 +91,27 @@ def parse_record(raw, identity):
         raise ScanError("Invalid public scan record") from exc
 
 
+def parse_dtrack_record(raw, identity):
+    """Validate a DTrack record without relaxing the existing full record contract."""
+    _, path = dtrack_paths(identity)
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_RECORD:
+        raise ScanError("Invalid DTrack record size")
+    try:
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys,
+                            parse_constant=no_nonfinite_constants)
+        sbom = record.get("sbom") if type(record) is dict else None
+        if (type(record) is not dict or set(record) != {"version", "identity", "status", "sbom"}
+                or type(record.get("version")) is not int or record["version"] != 1
+                or record.get("identity") != identity or record.get("status") != "succeeded"
+                or type(sbom) is not dict or set(sbom) != {"path", "sha256"}
+                or sbom["path"] != path or type(sbom["sha256"]) is not str
+                or not DIGEST.fullmatch(sbom["sha256"])):
+            raise ScanError("Invalid DTrack record")
+        return record
+    except (UnicodeError, ValueError, TypeError, RecursionError) as exc:
+        raise ScanError("Invalid DTrack record") from exc
+
+
 def verify_sbom(record, sbom):
     if (type(record) is not dict or record.get("status") != "succeeded"
             or type(record.get("sbom")) is not dict or type(record["sbom"].get("sha256")) is not str
@@ -75,3 +119,12 @@ def verify_sbom(record, sbom):
             or not 0 < len(sbom) <= MAX_SBOM_BYTES
             or "sha256:" + hashlib.sha256(sbom).hexdigest() != record["sbom"]["sha256"]):
         raise ScanError("SBOM does not match public scan record")
+
+
+def verify_dtrack_sbom(record, sbom):
+    if (type(record) is not dict or record.get("status") != "succeeded"
+            or type(record.get("sbom")) is not dict or type(record["sbom"].get("sha256")) is not str
+            or type(sbom) is not bytes
+            or not 0 < len(sbom) <= MAX_SBOM_BYTES
+            or "sha256:" + hashlib.sha256(sbom).hexdigest() != record["sbom"]["sha256"]):
+        raise ScanError("DTrack SBOM does not match public scan record")

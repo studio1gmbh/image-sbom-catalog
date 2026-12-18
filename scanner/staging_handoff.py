@@ -63,10 +63,14 @@ def _receive(env, api, directory, *, capture, events=("issues",), workflow_path=
     if expected != "sha256:" + digest or type(artifact.get("size_in_bytes")) is not int \
             or artifact["size_in_bytes"] != size:
         raise ScanError("Validated artifact metadata differs from job outputs")
+    return _read_file(directory, "sbom.cdx.json", size, digest, capture)
+
+
+def _read_file(directory, name, size, digest, capture):
     directory = Path(directory)
     entries = list(directory.iterdir())
-    if len(entries) != 1 or entries[0].name != "sbom.cdx.json":
-        raise ScanError("Expected exactly one raw SBOM file")
+    if len(entries) != 1 or entries[0].name != name:
+        raise ScanError("Expected exactly one raw " + name)
     path = entries[0]
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
@@ -104,6 +108,28 @@ def read_verified_sbom(env, api, directory, *, events=("issues",), workflow_path
     trusted validation, workflow authorization and a durable publication fence.
     """
     return _receive(env, api, directory, capture=True, events=events, workflow_path=workflow_path)
+
+
+def read_verified_dtrack_sbom(env, api, directory, *, events=("issues",), workflow_path=WORKFLOW_PATH):
+    """Capture a same-run DTrack projection uploaded by the validated handoff job."""
+    run_id, repo_id, validated_id, _, _, sha = check_context(env, events=events,
+                                                             workflow_path=workflow_path)
+    artifact_id = number(env.get("DTRACK_ARTIFACT_ID"))
+    size, digest, upload_digest = (env.get("DTRACK_SIZE"), env.get("DTRACK_SHA256"),
+                                   env.get("DTRACK_UPLOAD_SHA256"))
+    if (artifact_id == validated_id or not isinstance(size, str) or not _SIZE.fullmatch(size)
+            or int(size) > MAX_SBOM or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+            or upload_digest != digest):
+        raise ScanError("Missing or invalid DTrack artifact outputs")
+    artifact = api.json("/actions/artifacts/{}".format(artifact_id))
+    expected = verify_artifact_metadata(artifact, artifact_id, run_id, repo_id, sha)
+    if expected != "sha256:" + digest or type(artifact.get("size_in_bytes")) is not int \
+            or artifact["size_in_bytes"] != int(size):
+        raise ScanError("DTrack artifact metadata differs from job outputs")
+    result = _read_file(directory, "dtrack.cdx.json", int(size), digest, True)
+    if type(result) is not bytes:
+        raise ScanError("Invalid DTrack artifact")
+    return result
 
 
 def main():

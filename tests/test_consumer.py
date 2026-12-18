@@ -40,6 +40,24 @@ class ConsumerRecordTests(unittest.TestCase):
         with self.assertRaises(ScanError):
             consumer.verify_sbom({}, b"sbom")
 
+    def test_dtrack_record_uses_separate_namespace_and_success_shape(self):
+        record_path, sbom_path = consumer.dtrack_paths(IDENTITY)
+        self.assertEqual(record_path, "catalog/v1/dtrack-records/docker.io/library/redis/~/sha256-" +
+                         "a" * 64 + "/linux/amd64.json")
+        self.assertEqual(sbom_path, PATH.removesuffix(".cdx.json") + ".dtrack.cdx.json")
+        raw = consumer.encode_dtrack_record(IDENTITY, b"dtrack")
+        record = consumer.parse_dtrack_record(raw, IDENTITY)
+        self.assertEqual(set(record), {"version", "identity", "status", "sbom"})
+        self.assertEqual(set(record["sbom"]), {"path", "sha256"})
+        self.assertEqual(record["sbom"]["path"], sbom_path)
+        consumer.verify_dtrack_sbom(record, b"dtrack")
+        with self.assertRaises(ScanError):
+            consumer.verify_dtrack_sbom(record, b"full")
+        with self.assertRaises(ScanError):
+            invalid = json.loads(raw)
+            invalid["sbom"]["path"] = PATH
+            consumer.parse_dtrack_record(json.dumps(invalid).encode(), IDENTITY)
+
     def test_maximum_repository_identity_fits_record_limit(self):
         identity = dict(IDENTITY, repository="s1kom/" + "a" * 249)
         raw = consumer.encode_record(identity, "succeeded", b"sbom")
